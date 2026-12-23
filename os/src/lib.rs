@@ -9,6 +9,7 @@
 //! никогда не зависит от события; событие покупает только латентность.**
 
 pub mod link;
+pub mod revert;
 pub mod step;
 
 pub use step::{Step, StepOutcome};
