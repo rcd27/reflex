@@ -139,6 +139,9 @@ pub struct CtView {
     pub dst: CtDst,
     /// Метки записи. `None` — ядро их не прислало: пустую карту ctnetlink не шлёт вовсе.
     pub labels: Option<reflex_core::edge::Labels>,
+    /// Цель ответила хотя бы одним пакетом (`IPS_SEEN_REPLY` в `CTA_STATUS`). Ушедший и ни разу не
+    /// отвеченный разговор — улика блэкхола, различимая без счётчиков (`acct` ядро может не вести).
+    pub replied: bool,
 }
 
 const NFGEN: usize = 4;
@@ -179,9 +182,9 @@ const CTA_IP_V6_DST: u16 = 4;
 /// Чем кончился разбор одной порции дампа. `Done` — не «пусто», а «ядро сказало, что записей больше
 /// нет»: дамп приходит несколькими порциями, остановка по пустой порции читала бы обрыв как конец.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Chunk {
-    More(Vec<Entry>),
-    Done(Vec<Entry>),
+pub enum Chunk<T = Entry> {
+    More(Vec<T>),
+    Done(Vec<T>),
     Failed(i32),
 }
 
@@ -363,6 +366,7 @@ pub fn view_of(body: &[u8]) -> CtView {
         },
         CTA_STATUS => CtView {
             dst: be32_at(value, 0).map(CtDst::of_status).unwrap_or(built.dst),
+            replied: be32_at(value, 0).map_or(built.replied, |status| status & IPS_SEEN_REPLY != 0),
             ..built
         },
         CTA_ID => CtView {
@@ -442,16 +446,6 @@ const NLM_F_CREATE: u16 = 0x400;
 /// `IPS_SEEN_REPLY_BIT = 1` в `enum ip_conntrack_status`.
 const IPS_SEEN_REPLY: u32 = 1 << 1;
 
-fn replied_of(payload: &[u8]) -> bool {
-    payload
-        .get(NFGEN..)
-        .into_iter()
-        .flat_map(attrs)
-        .find(|(kind, _)| *kind == CTA_STATUS)
-        .and_then(|(_, value)| be32_at(value, 0))
-        .is_some_and(|status| status & IPS_SEEN_REPLY != 0)
-}
-
 fn event_of(kind: u16, flags: u16, payload: &[u8]) -> Option<CtEvent> {
     let happened = match (kind & 0xff, flags & NLM_F_CREATE) {
         (IPCTNL_MSG_CT_NEW, 0) => Some(CtKind::Changed),
@@ -459,12 +453,16 @@ fn event_of(kind: u16, flags: u16, payload: &[u8]) -> Option<CtEvent> {
         (IPCTNL_MSG_CT_DELETE, _) => Some(CtKind::Died),
         (_other, _) => None,
     };
+    let replied = payload
+        .get(NFGEN..)
+        .map(view_of)
+        .is_some_and(|view| view.replied);
     happened
         .zip(entry_of(payload))
         .map(|(kind, entry)| CtEvent {
             kind,
             entry,
-            replied: replied_of(payload),
+            replied,
         })
 }
 
@@ -499,6 +497,22 @@ pub fn events_of(buffer: &[u8]) -> Vec<CtEvent> {
 /// (`netlink::portion_of`), здесь лишь чем узнаётся запись.
 pub fn chunk_of(buffer: &[u8]) -> Chunk {
     match portion_of(buffer, |_kind, record| entry_of(record)) {
+        Portion::More(found) => Chunk::More(found),
+        Portion::Done(found) => Chunk::Done(found),
+        Portion::Failed(code) => Chunk::Failed(code),
+    }
+}
+
+/// Порция дампа — видами целиком: концы любого семейства, счёт, признак ответа. Вид без исходной
+/// четвёрки не отдаётся — как и запись ([`entry_of`]).
+pub fn views_chunk_of(buffer: &[u8]) -> Chunk<CtView> {
+    let viewed = |record: &[u8]| {
+        record
+            .get(NFGEN..)
+            .map(view_of)
+            .filter(|view| view.ends != CtEnds::Unknown)
+    };
+    match portion_of(buffer, |_kind, record| viewed(record)) {
         Portion::More(found) => Chunk::More(found),
         Portion::Done(found) => Chunk::Done(found),
         Portion::Failed(code) => Chunk::Failed(code),

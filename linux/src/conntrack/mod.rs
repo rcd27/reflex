@@ -15,6 +15,6 @@ pub use dump::{Dump, DumpError};
 pub use edge::{CtEdge, TimeoutBase};
 pub use events::Events;
 pub use wire::{
-    chunk_of, entry_of, events_of, view_of, Chunk, Counts, CtDst, CtEnds, CtEvent, CtKind, CtTcp,
-    CtView, Entry, Tuple,
+    chunk_of, entry_of, events_of, view_of, views_chunk_of, Chunk, Counts, CtDst, CtEnds, CtEvent,
+    CtKind, CtTcp, CtView, Entry, Tuple,
 };

@@ -16,6 +16,15 @@ fn dst_nat_is_read_from_status_and_absence_is_unknown() {
     assert_eq!(view_of(&tlv_be32(8, 7)).dst, CtDst::Unknown);
 }
 
+/// Ответ видели — бит `IPS_SEEN_REPLY` (1) в `CTA_STATUS`. Без статуса — «не видели»: дамп без статуса
+/// не строит записи, и вывод «без ответа» здесь не обитаем.
+#[test]
+fn a_seen_reply_is_read_from_status() {
+    assert!(view_of(&tlv_be32(3, (1 << 1) | (1 << 3))).replied);
+    assert!(!view_of(&tlv_be32(3, 1 << 3)).replied);
+    assert!(!view_of(&tlv_be32(8, 7)).replied);
+}
+
 /// Один атрибут netlink: заголовок (длина без паддинга + тип) и тело, выровненное до четырёх.
 fn tlv_bytes(kind: u16, body: &[u8]) -> Vec<u8> {
     let len = (4 + body.len()) as u16;

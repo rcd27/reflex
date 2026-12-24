@@ -1,7 +1,7 @@
 //! Сокет к ctnetlink. Всё IO — здесь, и только здесь. Мутация буфера неизбежна на границе
 //! системного вызова и заперта в ней: разбор того, что легло, живёт в `wire` и мутации не знает.
 
-use super::wire::{chunk_of, Chunk, Entry, Tuple};
+use super::wire::{chunk_of, views_chunk_of, Chunk, CtView, Entry, Tuple};
 use crate::netlink::{errno, nested, tlv};
 use libc::{c_int, c_void, close, recv, send, socket, AF_NETLINK, SOCK_RAW};
 
@@ -21,6 +21,8 @@ const CTA_PROTO_SRC_PORT: u16 = 2;
 const CTA_PROTO_DST_PORT: u16 = 3;
 const NLM_F_DUMP: u16 = 0x300;
 const AF_INET_FAMILY: u8 = 2;
+/// `AF_UNSPEC` в заголовке дампа — записи всех семейств, IPv4 и IPv6.
+const AF_UNSPEC_FAMILY: u8 = 0;
 const REQUEST_LEN: u32 = 20;
 const BUFFER: usize = 64 * 1024;
 
@@ -39,7 +41,7 @@ pub struct Dump {
     fd: c_int,
 }
 
-fn request(seq: u32) -> [u8; REQUEST_LEN as usize] {
+fn request(seq: u32, family: u8) -> [u8; REQUEST_LEN as usize] {
     let kind = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_GET;
     let flags = NLM_F_REQUEST | NLM_F_DUMP;
     let (len, kind, flags, seq) = (
@@ -49,26 +51,8 @@ fn request(seq: u32) -> [u8; REQUEST_LEN as usize] {
         seq.to_ne_bytes(),
     );
     [
-        len[0],
-        len[1],
-        len[2],
-        len[3],
-        kind[0],
-        kind[1],
-        flags[0],
-        flags[1],
-        seq[0],
-        seq[1],
-        seq[2],
-        seq[3],
-        0,
-        0,
-        0,
-        0,
-        AF_INET_FAMILY,
-        0,
-        0,
-        0,
+        len[0], len[1], len[2], len[3], kind[0], kind[1], flags[0], flags[1], seq[0], seq[1],
+        seq[2], seq[3], 0, 0, 0, 0, family, 0, 0, 0,
     ]
 }
 
@@ -112,7 +96,7 @@ impl Dump {
         let asked = forgetting(2, tuple);
         match unsafe { send(self.fd, asked.as_ptr() as *const c_void, asked.len(), 0) } {
             below if below < 0 => Err(DumpError::Send(errno())),
-            _sent => self.drain(Vec::new()).map(|_nothing| ()),
+            _sent => self.drain(Vec::new(), chunk_of).map(|_nothing| ()),
         }
     }
 
@@ -129,23 +113,32 @@ impl Dump {
     /// Все записи conntrack на этот момент. Дамп приходит несколькими порциями, конец объявляет ЯДРО
     /// (`NLMSG_DONE`), не пустая порция: остановка по пустоте читала бы обрыв как конец.
     pub fn entries(&self) -> Result<Vec<Entry>, DumpError> {
-        let asked = request(1);
+        self.dumped(AF_INET_FAMILY, chunk_of)
+    }
+
+    /// Все разговоры обоих семейств — видами целиком (концы V4 или V6, счёт, ответ видели).
+    pub fn views(&self) -> Result<Vec<CtView>, DumpError> {
+        self.dumped(AF_UNSPEC_FAMILY, views_chunk_of)
+    }
+
+    fn dumped<T>(&self, family: u8, chunk: fn(&[u8]) -> Chunk<T>) -> Result<Vec<T>, DumpError> {
+        let asked = request(1, family);
         match unsafe { send(self.fd, asked.as_ptr() as *const c_void, asked.len(), 0) } {
             below if below < 0 => Err(DumpError::Send(errno())),
-            _sent => self.drain(Vec::new()),
+            _sent => self.drain(Vec::new(), chunk),
         }
     }
 
-    fn drain(&self, so_far: Vec<Entry>) -> Result<Vec<Entry>, DumpError> {
+    fn drain<T>(&self, so_far: Vec<T>, chunk: fn(&[u8]) -> Chunk<T>) -> Result<Vec<T>, DumpError> {
         // Мутация живёт ровно здесь: ядру нужен буфер, в который оно пишет.
         let mut buffer = vec![0u8; BUFFER];
         match unsafe { recv(self.fd, buffer.as_mut_ptr() as *mut c_void, BUFFER, 0) } {
             below if below < 0 => Err(DumpError::Recv(errno())),
             0 => Ok(so_far),
-            got => match chunk_of(&buffer[..got as usize]) {
+            got => match chunk(&buffer[..got as usize]) {
                 Chunk::Failed(code) => Err(DumpError::Kernel(code)),
                 Chunk::Done(last) => Ok(so_far.into_iter().chain(last).collect()),
-                Chunk::More(more) => self.drain(so_far.into_iter().chain(more).collect()),
+                Chunk::More(more) => self.drain(so_far.into_iter().chain(more).collect(), chunk),
             },
         }
     }
