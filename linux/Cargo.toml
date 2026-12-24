@@ -23,6 +23,9 @@ nfqueue = ["dep:nfq", "conntrack"]
 # conntrack: чтение счётчиков ядра по каждому разговору через ctnetlink. Зависимостей сверх `libc`
 # нет намеренно: дверь узкая (один дамп-запрос), а крейты netlink тянут рантайм ради того же.
 conntrack = []
+# nflog: копии пакетов из журнала ядра (NFLOG) с путём — владелец сокета, интерфейсы, запись
+# conntrack. Тянет `conntrack`: запись в копии разбирает тот же `view_of`, что у очереди и дампа.
+nflog = ["conntrack"]
 # tun: УСТАРЕЛА 05.09.2026 по той же причине, что и `tc`, — единственный потребитель закрыт.
 # Помечена атрибутом в `src/lib.rs`. Ниже — что именно предстоит разобрать.
 #
@@ -82,6 +85,11 @@ required-features = ["nfqueue"]
 name = "ct-dump"
 path = "examples/ct-dump.rs"
 required-features = ["conntrack"]
+
+[[example]]
+name = "nflog-watch"
+path = "examples/nflog-watch.rs"
+required-features = ["nflog"]
 
 [[example]]
 name = "ct-events"

@@ -26,6 +26,9 @@ pub mod leave;
 pub(crate) mod netlink;
 #[cfg(feature = "nfqueue")]
 pub mod nfqueue;
+// Журнал ядра: копия пакета с путём (владелец, интерфейсы) без удержания.
+#[cfg(feature = "nflog")]
+pub mod nflog;
 // Свой сокет к NFNL_SUBSYS_QUEUE: разбирает NFQA_CT и кладёт его в вердикт — чего крейт `nfq` не
 // умеет. Читает вид края через `conntrack::view_of` (потому `nfqueue` тянет `conntrack`).
 #[cfg(feature = "nfqueue")]
