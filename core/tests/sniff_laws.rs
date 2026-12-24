@@ -199,6 +199,7 @@ fn wires() -> Vec<(&'static str, Vec<Head>)> {
         ("quic_with_its_tail", quic_with_its_tail()),
         ("initials_apart", initials_apart()),
         ("socks_split", socks_split()),
+        ("chrome_quic_padded", chrome_quic_padded()),
     ]
 }
 
@@ -212,6 +213,7 @@ fn every_wire_is_named() {
         ("quic_with_its_tail", "target.lab"),
         ("initials_apart", "www.google.com"),
         ("socks_split", "youtube.com"),
+        ("chrome_quic_padded", "youtube.com"),
     ];
     wires()
         .into_iter()
@@ -220,6 +222,37 @@ fn every_wire_is_named() {
             Disclosed::Spoken(spoken) => assert_eq!(&*spoken.name, host, "{name}"),
             other => panic!("{name}: имени нет — {other:?}"),
         });
+}
+
+/// Chrome 24.12.2026 (станция, браузер без прокси): три первые датаграммы разговора с
+/// `youtube.com`. Датаграмма с `Initial` добита до 1252 байт нулями ПОСЛЕ QUIC-пакета.
+fn chrome_quic_padded() -> Vec<Head> {
+    heads(
+        include_bytes!("fixtures/sniff/chrome_quic_padded.pcap"),
+        Ipv4Addr::new(142, 251, 157, 4),
+    )
+}
+
+/// ЗАКОН: знание не зависит от того, нарезаны датаграммы по копиям или склеены в одну. Копия на
+/// крюке `output` снимается до нарезки GSO: браузер отдаёт ядру несколько датаграмм одним
+/// буфером, и копия журнала — их склейка. Живой прогон назвал QUIC ноль раз из сотен, пока обход
+/// пакетов спотыкался о добивку нулями между датаграммами.
+#[test]
+fn gluing_datagrams_into_one_copy_changes_nothing() {
+    let apart = chrome_quic_padded();
+    let glued: Vec<u8> = apart
+        .iter()
+        .flat_map(|head| match head {
+            Head::Datagram(bytes) => bytes.clone(),
+            Head::Stream { .. } | Head::Opened { .. } => Vec::new(),
+        })
+        .collect();
+    let named = last(&apart);
+    assert!(
+        matches!(&named.host, Disclosed::Spoken(h) if &*h.name == "youtube.com"),
+        "по отдельности: {named:?}"
+    );
+    assert_eq!(last(&[Head::Datagram(glued)]), named);
 }
 
 /// ЗАКОН 1: знание не убывает ни на одном шаге.

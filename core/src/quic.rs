@@ -290,15 +290,28 @@ pub fn crypto_of(datagram: &[u8]) -> Vec<(u64, Vec<u8>)> {
 /// уложить несколько пакетов в одну датаграмму, и браузер так делает — запись `quic_drop`
 /// корпуса несёт по два `Initial` в датаграмме, и второй держит хвост `ClientHello`. Обход снят с
 /// mihomo (`component/sniffer/quic_sniffer.go`, `readQUICData`). Обход кончается на первом
-/// не-`Initial` либо на заполнителе: после них `ClientHello` клиента не лежит.
+/// не-`Initial`: после него `ClientHello` клиента не лежит.
+///
+/// Нули между пакетами пропускаются: это добивка датаграммы (Chrome добивает датаграмму с
+/// `Initial` до 1252 байт нулями ПОСЛЕ пакета), а пакет с нуля начаться не может — фиксированный
+/// бит заголовка всегда единица (RFC 9000 §17). Без пропуска обход вставал на добивке, и копия,
+/// снятая до нарезки GSO (несколько датаграмм одним буфером), отдавала только первую — хвост
+/// приветствия во второй терялся, и живой QUIC не назывался ни разу.
 fn coalesced(datagram: &[u8]) -> Vec<&[u8]> {
     match parse_header(datagram).map(|header| header.pn_offset + header.length) {
         Some(end) if end < datagram.len() => std::iter::once(&datagram[..end])
-            .chain(coalesced(&datagram[end..]))
+            .chain(coalesced(unpadded(&datagram[end..])))
             .collect(),
         Some(_) => vec![datagram],
         None => Vec::new(),
     }
+}
+
+/// Остаток после добивки нулями.
+fn unpadded(rest: &[u8]) -> &[u8] {
+    rest.iter()
+        .position(|byte| *byte != 0)
+        .map_or(&[], |at| &rest[at..])
 }
 
 /// Склеить куски, собранные с нескольких датаграмм, и попробовать достать имя.
