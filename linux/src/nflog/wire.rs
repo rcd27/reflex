@@ -162,6 +162,13 @@ pub fn logged_of(buffer: &[u8]) -> Logged {
     }
 }
 
+/// Копия из кадра записи `LINKTYPE_NFLOG` (`tcpdump -i nflog:N`): это сообщение ядра без
+/// заголовка netlink — `nfgenmsg` и те же атрибуты. Разбор тот же, что у сокета: второй читатель
+/// одних байтов разошёлся бы с первым молча. Короче `nfgenmsg` — не копия.
+pub fn recorded(frame: &[u8]) -> Option<Copy> {
+    frame.get(NFGEN..).map(copy_of)
+}
+
 /// Атрибуты одной копии. Свёртка: незнакомые атрибуты пропускаются — ядро новее нас вправе
 /// приложить больше.
 fn copy_of(body: &[u8]) -> Copy {
@@ -359,6 +366,28 @@ mod tests {
                 .collect();
             assert_eq!(parts, whole, "граница после {cut}");
         });
+    }
+
+    /// ЗАКОН: копия из записи равна копии из сокета — `tcpdump -i nflog:N` и журнал невода читают
+    /// одни и те же копии разными руками, и расхождение было бы ошибкой разбора, а не сети.
+    #[test]
+    fn a_recorded_copy_is_the_socket_copy() {
+        let message = kernel_copy(&[
+            (NFULA_PACKET_HDR, packet_hdr(3)),
+            (NFULA_IFINDEX_OUTDEV, 2u32.to_be_bytes().to_vec()),
+            (NFULA_UID, 1000u32.to_be_bytes().to_vec()),
+            (NFULA_PAYLOAD, vec![0x45, 0, 0, 21, 7]),
+        ]);
+        let from_socket = match logged_of(&message) {
+            Logged::Copies(copies) => copies,
+            other => panic!("ждали копию, пришло {other:?}"),
+        };
+        assert_eq!(
+            recorded(&message[NLMSG_HDR..])
+                .into_iter()
+                .collect::<Vec<_>>(),
+            from_socket
+        );
     }
 
     /// Запись conntrack разбирается тем же чеканщиком, что у очереди и дампа.

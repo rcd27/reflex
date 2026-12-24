@@ -46,6 +46,11 @@ pub enum Link {
     /// `LINKTYPE_RAW` (101): канального слоя нет, первым байтом IP. Так пишет сам движок — очередь
     /// ядра отдаёт ему голый пакет (см. [`opening`]).
     Raw,
+    /// `LINKTYPE_NFLOG` (239): копия из журнала ядра, как её отдал nfnetlink, — заголовок
+    /// `nfgenmsg` (4 байта) и атрибуты `NFULA_*`; пакет лежит в `NFULA_PAYLOAD`, рядом — uid,
+    /// интерфейсы, крюк. Так пишет `tcpdump -i nflog:N`: чужие руки на тех же копиях, что читает
+    /// журнал невода (`reflex_linux::nflog`).
+    Nflog,
 }
 
 /// Канальный слой Ethernet: две марки и род содержимого.
@@ -91,6 +96,7 @@ impl Frame {
             Link::Sll => SLL_HEADER,
             Link::Sll2 => SLL2_HEADER,
             Link::Raw => 0,
+            Link::Nflog => return nflog_payload(&self.bytes),
         };
 
         self.bytes.get(after..).unwrap_or(&[])
@@ -143,6 +149,32 @@ const LINUX_SLL: u32 = 113;
 const LINUX_SLL2: u32 = 276;
 /// `LINKTYPE_RAW` — голый IP, так пишет сам движок.
 const RAW: u32 = 101;
+/// `LINKTYPE_NFLOG` — копии журнала ядра (`tcpdump -i nflog:N`).
+const NFLOG: u32 = 239;
+/// `NFULA_PAYLOAD` — атрибут с самим пакетом (`nfnetlink_log.h`).
+const NFULA_PAYLOAD: u16 = 9;
+
+/// Пакет из кадра `LINKTYPE_NFLOG`: обход атрибутов после `nfgenmsg`. Длина и род атрибута — в
+/// порядке байтов писавшей машины (так их кладёт ядро, и `tcpdump` их не трогает), значения — в
+/// сетевом; файл другого порядка до кадров не доходит ([`header`]). Длина включает заголовок и не
+/// включает выравнивание до четырёх. Обрыв — пустой срез.
+fn nflog_payload(bytes: &[u8]) -> &[u8] {
+    std::iter::successors(Some(4usize), |at| {
+        bytes
+            .get(*at..*at + 2)
+            .map(|len| usize::from(u16::from_ne_bytes([len[0], len[1]])))
+            .filter(|len| *len >= 4)
+            .map(|len| at + ((len + 3) & !3))
+    })
+    .take_while(|at| *at + 4 <= bytes.len())
+    .find_map(|at| {
+        let len = usize::from(u16::from_ne_bytes([bytes[at], bytes[at + 1]]));
+        let kind = u16::from_ne_bytes([bytes[at + 2], bytes[at + 3]]) & 0x7fff;
+        (kind == NFULA_PAYLOAD && len >= 4).then(|| bytes.get(at + 4..at + len))?
+    })
+    .unwrap_or(&[])
+}
+
 /// Потолок кадра, объявляемый писателем движка: пакет из очереди ядра длиннее не бывает.
 const SNAPLEN: u32 = 65_535;
 /// Длина «cooked»-заголовка первой редакции: род пакета, род адреса, длина адреса, адрес, протокол.
@@ -245,6 +277,9 @@ fn header(data: &[u8]) -> Result<(bool, Link), Broken> {
             LINUX_SLL => Ok((swapped, Link::Sll)),
             LINUX_SLL2 => Ok((swapped, Link::Sll2)),
             RAW => Ok((swapped, Link::Raw)),
+            // Атрибуты NFLOG — в порядке байтов писавшей машины, а не файла: чужой порядок не
+            // читается, а не читается молча-неверно.
+            NFLOG if !swapped => Ok((swapped, Link::Nflog)),
             link_type => Err(Broken::UnsupportedLink { link_type }),
         },
     }
@@ -519,6 +554,50 @@ mod tests {
         assert!(matches!(
             read(&file, Instant::now()),
             (_, Some(Broken::UnsupportedLink { link_type: 105 }))
+        ));
+    }
+
+    /// Атрибут NFLOG: длина и род в порядке машины, тело выровнено до четырёх.
+    fn attribute(kind: u16, value: &[u8]) -> Vec<u8> {
+        let len = (4 + value.len()) as u16;
+        len.to_ne_bytes()
+            .into_iter()
+            .chain(kind.to_ne_bytes())
+            .chain(value.iter().copied())
+            .chain(std::iter::repeat_n(0, (4 - value.len() % 4) % 4))
+            .collect()
+    }
+
+    /// `tcpdump -i nflog:N` пишет копию журнала: пакет — в `NFULA_PAYLOAD`, перед ним и после него
+    /// чужие атрибуты с невыровненными телами. Отдаётся ровно пакет.
+    #[test]
+    fn an_nflog_capture_offers_its_packet() {
+        let packet = b"\x45\x00\x00\x1dqqqqq";
+        let frame: Vec<u8> = [2u8, 0, 0, 110]
+            .into_iter()
+            .chain(attribute(1, &[8, 0, 3, 0]))
+            .chain(attribute(10, b"pre"))
+            .chain(attribute(NFULA_PAYLOAD, packet))
+            .chain(attribute(11, &1000u32.to_be_bytes()))
+            .collect();
+        let mut file = pcap_of(&[(1, 0, &frame)]);
+        file.splice(20..24, NFLOG.to_le_bytes());
+        let (frames, broken) = read(&file, Instant::now());
+        assert_eq!(broken, None);
+        assert_eq!(frames[0].link, Link::Nflog);
+        assert_eq!(frames[0].network(), &packet[..]);
+    }
+
+    /// Запись NFLOG чужого порядка байтов не читается: атрибуты в ней — в порядке писавшей машины,
+    /// и прочесть их своим значило бы молча получить мусор.
+    #[test]
+    fn an_nflog_capture_of_the_other_byte_order_is_refused() {
+        let mut file = pcap_of(&[]);
+        file.splice(0..4, [0xa1, 0xb2, 0xc3, 0xd4]);
+        file.splice(20..24, NFLOG.to_be_bytes());
+        assert!(matches!(
+            read(&file, Instant::now()),
+            (_, Some(Broken::UnsupportedLink { link_type: 239 }))
         ));
     }
 

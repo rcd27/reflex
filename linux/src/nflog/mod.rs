@@ -16,5 +16,6 @@ mod wire;
 
 pub use socket::{LogError, LogSocket, Taken};
 pub use wire::{
-    bind_request, flags_request, logged_of, missed, mode_request, Attach, Copy, Hook, Logged,
+    bind_request, flags_request, logged_of, missed, mode_request, recorded, Attach, Copy, Hook,
+    Logged,
 };
