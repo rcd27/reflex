@@ -6,7 +6,7 @@ fn target() -> SocketAddrV4 {
 }
 
 /// ЗАВЁРНУТОЕ РАЗВОРАЧИВАЕТСЯ В ТО ЖЕ САМОЕ: адрес и нагрузка переживают круг encapsulated →
-/// decapsulated — ровно то, что проходит настоящий ответ рефлектора Telegram через `xray`.
+/// decapsulated.
 #[test]
 fn a_wrapped_ipv4_datagram_round_trips() {
     let wrapped = encapsulated(target(), b"rtp-payload");
@@ -19,8 +19,8 @@ fn a_wrapped_ipv4_datagram_round_trips() {
     }
 }
 
-/// IPv6-ОТВЕТ РАЗБИРАЕТСЯ: RFC не запрещает релею ответить этим видом адреса, и наш разбор
-/// не вправе о нём не знать только потому, что в проде мы пока называем цель по IPv4.
+/// IPv6-ОТВЕТ РАЗБИРАЕТСЯ: RFC не запрещает релею ответить этим видом адреса, и разбор не вправе о
+/// нём не знать.
 #[test]
 fn an_ipv6_reply_is_parsed() {
     let addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
@@ -63,16 +63,42 @@ fn a_truncated_header_is_malformed() {
     assert_eq!(decapsulated(&[]), Decapsulated::Malformed);
 }
 
-/// ДОМЕН (ATYP 3) — `Malformed`: адрес ответа релея обязан быть адресом, иначе впрыскивать
-/// пакет человеку не от кого — заголовку IP нужен адрес, а не имя.
+/// ДОМЕН (ATYP 3) РАЗБИРАЕТСЯ: что с ним делать, решает читающий, не грамматика. Обрезанное имя и
+/// неизвестный вид адреса — `Malformed`.
 #[test]
-fn a_domain_reply_is_malformed() {
-    let header: Vec<u8> = vec![0x00, 0x00, 0x00, 0x03, 3, b'a', b'b', b'c', 0x01, 0xbb];
-    assert_eq!(decapsulated(&header), Decapsulated::Malformed);
+fn a_domain_is_parsed_and_an_unknown_kind_is_malformed() {
+    let header: Vec<u8> = vec![
+        0x00, 0x00, 0x00, 0x03, 3, b'a', b'b', b'c', 0x01, 0xbb, b'!',
+    ];
+    assert_eq!(
+        decapsulated(&header),
+        Decapsulated::Named {
+            host: "abc",
+            port: 443,
+            payload: b"!"
+        }
+    );
+    assert_eq!(decapsulated(&header[..7]), Decapsulated::Malformed);
+    let unknown: Vec<u8> = vec![0x00, 0x00, 0x00, 0x09, 1, 2, 3, 4, 0x01, 0xbb];
+    assert_eq!(decapsulated(&unknown), Decapsulated::Malformed);
+}
+
+/// IPv6 ЗАВОРАЧИВАЕТСЯ ТАК ЖЕ: круг encapsulated → decapsulated сохраняет адрес и нагрузку.
+#[test]
+fn a_wrapped_ipv6_datagram_round_trips() {
+    let target = SocketAddrV6::new(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1), 1400, 0, 0);
+    let wrapped = encapsulated(target, b"rtp-payload");
+    assert_eq!(
+        decapsulated(&wrapped),
+        Decapsulated::Datagram {
+            from: SocketAddr::V6(target),
+            payload: b"rtp-payload"
+        }
+    );
 }
 
 /// ПОЛЕЗНАЯ НАГРУЗКА ОТДАЁТСЯ СРЕЗОМ, А НЕ КОПИЕЙ: указатель совпадает с хвостом исходного
-/// буфера. Копия на каждой звонковой датаграмме — это аллокация в горячем пути голоса.
+/// буфера. Копия на каждой датаграмме — это аллокация в горячем пути.
 #[test]
 fn the_payload_is_a_slice_not_a_copy() {
     let wrapped = encapsulated(target(), b"no-copy");

@@ -27,7 +27,8 @@
 //!
 //! # `Fragmented`/`Malformed` — пропуск, а не ошибка ассоциации
 //!
-//! [`received`](Association::received) тихо пропускает [`Decapsulated::Fragmented`] и
+//! [`received`](Association::received) тихо пропускает [`Decapsulated::Fragmented`],
+//! [`Decapsulated::Named`] (цель клиент называет адресом — ответ доменом не наш протокол) и
 //! [`Decapsulated::Malformed`] (см. докблок [`reflex_core::socks_udp`], откуда взяты сами формы) и
 //! ждёт следующую датаграмму: единичный мусорный или фрагментированный пакет — не повод объявить
 //! всю ассоциацию мёртвой, а полноценного склеивания фрагментов этот клиент не делает нигде.
@@ -188,6 +189,13 @@ impl Association {
             Err(err) => Err(format!("SOCKS5 UDP: приём от релея упал: {err}")),
             Ok(n) => Ok(match decapsulated(&buf[..n]) {
                 Decapsulated::Datagram { from, payload } => Some((from, payload.to_vec())),
+                // Цель этот клиент называет адресом ([`encapsulated`] от `SocketAddrV4`), и доменом
+                // релей вправе отвечать лишь тому, кто сам назвал цель доменом: такой ответ на
+                // нашей паре сокетов — не наш протокол. Адрес ответа обязан быть адресом.
+                Decapsulated::Named { .. } => {
+                    tracing::debug!("SOCKS5 UDP: ответ доменом пропущен — цель называлась адресом");
+                    None
+                }
                 Decapsulated::Fragmented => {
                     tracing::debug!("SOCKS5 UDP: фрагмент датаграммы пропущен");
                     None
