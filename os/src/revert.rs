@@ -48,28 +48,51 @@ impl Record for Vec<u8> {
     }
 }
 
-/// Способность тронуть состояние ОС и вернуть его. Заявить её, не назвав, как снимается слепок и
-/// как он возвращается, нельзя:
+/// Способность вернуть состояние ОС к слепку — всё, что нужно уборке после смерти
+/// ([`Journal::recover`]). Отдельно от касания: уборке незачем ни снимать слепок, ни трогать систему,
+/// и тип не даёт ей сделать ни того, ни другого. Заявить её, не назвав возврат, нельзя:
 ///
 /// ```compile_fail,E0046
-/// use reflex_os::revert::{Recorded, Revertible};
+/// use reflex_os::revert::Restore;
 /// struct Careless;
-/// impl Revertible for Careless {
+/// impl Restore for Careless {
 ///     const NAME: &'static str = "careless";
 ///     type Snapshot = Vec<u8>;
-///     type Change = ();
 ///     type Error = ();
-///     fn apply(&self, _: &(), _: &Recorded<Vec<u8>>) -> Result<(), ()> { Ok(()) }
 /// }
 /// ```
-pub trait Revertible {
+pub trait Restore {
     /// Имя слепка в журнале. Одно на способность: два касания одного предмета — одно касание.
     const NAME: &'static str;
     type Snapshot: Record;
-    type Change;
     type Error;
 
-    /// Состояние того, что способность трогает, — ровно то, к чему вернётся [`restore`](Self::restore).
+    /// Вернуть к слепку. Повторный возврат к тому же слепку обязан быть безвреден.
+    fn restore(&self, to: &Self::Snapshot) -> Result<(), Self::Error>;
+}
+
+/// Способность тронуть состояние ОС и вернуть его. Заявить её, не назвав, как снимается слепок,
+/// нельзя:
+///
+/// ```compile_fail,E0046
+/// use reflex_os::revert::{Recorded, Restore, Revertible};
+/// struct Careless;
+/// impl Restore for Careless {
+///     const NAME: &'static str = "careless";
+///     type Snapshot = Vec<u8>;
+///     type Error = ();
+///     fn restore(&self, _: &Vec<u8>) -> Result<(), ()> { Ok(()) }
+/// }
+/// impl Revertible for Careless {
+///     type Change = ();
+///     fn apply(&self, _: &(), _: &Recorded<Vec<u8>>) -> Result<(), ()> { Ok(()) }
+/// }
+/// ```
+pub trait Revertible: Restore {
+    type Change;
+
+    /// Состояние того, что способность трогает, — ровно то, к чему вернётся
+    /// [`restore`](Restore::restore).
     fn snapshot(&self) -> Result<Self::Snapshot, Self::Error>;
     /// Изменить. Свидетельство — что слепок до изменения уже на диске.
     fn apply(
@@ -77,8 +100,6 @@ pub trait Revertible {
         change: &Self::Change,
         recorded: &Recorded<Self::Snapshot>,
     ) -> Result<(), Self::Error>;
-    /// Вернуть к слепку. Повторный возврат к тому же слепку обязан быть безвреден.
-    fn restore(&self, to: &Self::Snapshot) -> Result<(), Self::Error>;
 }
 
 /// Свидетельство: слепок записан в журнал. Построить его снаружи нельзя:
@@ -182,7 +203,7 @@ impl Journal {
     }
 
     /// Вернуть то, что не вернул прошлый запуск. Звать до первого [`touch`](Self::touch).
-    pub fn recover<C: Revertible>(
+    pub fn recover<C: Restore>(
         &self,
         capability: &C,
     ) -> Result<Recovered, RecoverError<C::Error>> {
@@ -201,7 +222,7 @@ impl Journal {
         }
     }
 
-    fn path<C: Revertible>(&self) -> PathBuf {
+    fn path<C: Restore>(&self) -> PathBuf {
         self.dir.join(C::NAME)
     }
 

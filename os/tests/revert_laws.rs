@@ -11,7 +11,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use reflex_os::revert::{
-    Journal, Record, Recorded, RecoverError, Recovered, RevertError, Revertible, TouchError,
+    Journal, Record, Recorded, RecoverError, Recovered, RevertError, Restore, Revertible, TouchError,
 };
 
 /// «Состояние ОС» стенда — строка в файле.
@@ -35,11 +35,21 @@ impl Record for Was {
     }
 }
 
-impl Revertible for Desk {
+impl Restore for Desk {
     const NAME: &'static str = "desk";
     type Snapshot = Was;
-    type Change = String;
     type Error = String;
+
+    fn restore(&self, to: &Was) -> Result<(), String> {
+        match self.refuse_restore.load(Ordering::SeqCst) {
+            true => Err("возврат отвергнут".to_owned()),
+            false => fs::write(&self.state, &to.0).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+impl Revertible for Desk {
+    type Change = String;
 
     fn snapshot(&self) -> Result<Was, String> {
         fs::read_to_string(&self.state)
@@ -51,13 +61,6 @@ impl Revertible for Desk {
         match change.as_str() {
             "отказ" => Err("изменение отвергнуто".to_owned()),
             set => fs::write(&self.state, set).map_err(|e| e.to_string()),
-        }
-    }
-
-    fn restore(&self, to: &Was) -> Result<(), String> {
-        match self.refuse_restore.load(Ordering::SeqCst) {
-            true => Err("возврат отвергнут".to_owned()),
-            false => fs::write(&self.state, &to.0).map_err(|e| e.to_string()),
         }
     }
 }
