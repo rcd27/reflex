@@ -15,7 +15,7 @@ use std::net::{SocketAddr, SocketAddrV4};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::socks_udp::{accepted_no_auth, greeting, read_reply};
+use crate::socks_udp::{accepted_no_auth, greeting, read_reply, Unopened};
 
 const VERSION: u8 = 0x05;
 const CMD_CONNECT: u8 = 0x01;
@@ -41,7 +41,12 @@ pub async fn connected(proxy: SocketAddrV4, target: SocketAddrV4) -> Result<TcpS
         .write_all(&connect_request(target))
         .await
         .map_err(|err| format!("SOCKS5 CONNECT: запрос не отправлен: {err}"))?;
-    let _bound = read_reply(&mut stream, *proxy.ip(), "CONNECT").await?;
+    let _bound = read_reply(&mut stream, *proxy.ip(), "CONNECT")
+        .await
+        .map_err(|unopened| match unopened {
+            Unopened::Refused(rep) => format!("SOCKS5 CONNECT отказан сервером, REP={rep:#x}"),
+            Unopened::Torn(why) => why,
+        })?;
     Ok(stream)
 }
 

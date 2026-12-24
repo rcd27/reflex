@@ -66,15 +66,11 @@ pub enum Unopened {
 impl std::fmt::Display for Unopened {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Unopened::Refused(rep) => write!(f, "SOCKS5: отказано сервером, REP={rep:#x}"),
+            Unopened::Refused(rep) => {
+                write!(f, "SOCKS5 ASSOCIATE отказан сервером, REP={rep:#x}")
+            }
             Unopened::Torn(why) => f.write_str(why),
         }
-    }
-}
-
-impl From<Unopened> for String {
-    fn from(unopened: Unopened) -> String {
-        unopened.to_string()
     }
 }
 
@@ -124,10 +120,9 @@ impl Association {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .await
             .map_err(torn("SOCKS5 UDP: локальный сокет не поднят"))?;
-        socket
-            .connect(relay)
-            .await
-            .map_err(torn(&format!("SOCKS5 UDP: connect к релею {relay} не удался")))?;
+        socket.connect(relay).await.map_err(torn(&format!(
+            "SOCKS5 UDP: connect к релею {relay} не удался"
+        )))?;
 
         let (closed_tx, closed_rx) = watch::channel(false);
         let watcher = tokio::spawn(watch_control(control, closed_tx));

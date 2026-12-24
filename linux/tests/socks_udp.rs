@@ -69,7 +69,10 @@ async fn a_refusing_proxy_is_told_from_a_broken_one() {
         let (mut control, _peer) = control_listener.accept().await.expect("accept control");
         let mut greeting = [0u8; 3];
         control.read_exact(&mut greeting).await.expect("greeting");
-        control.write_all(&[0x05, 0x00]).await.expect("method reply");
+        control
+            .write_all(&[0x05, 0x00])
+            .await
+            .expect("method reply");
         let mut associate = [0u8; 10];
         control.read_exact(&mut associate).await.expect("associate");
         control
