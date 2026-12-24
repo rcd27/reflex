@@ -17,10 +17,7 @@ use tokio::net::TcpStream;
 
 use crate::socks_udp::{accepted_no_auth, greeting, read_reply, Unopened};
 
-const VERSION: u8 = 0x05;
-const CMD_CONNECT: u8 = 0x01;
-const RESERVED: u8 = 0x00;
-const ATYP_V4: u8 = 0x01;
+use reflex_core::socks5::{ATYP_V4, CONNECT, RESERVED, VERSION};
 
 /// TCP к `target` через SOCKS5-прокси `proxy`: greeting (no-auth) → `CONNECT target` → поток.
 pub async fn connected(proxy: SocketAddrV4, target: SocketAddrV4) -> Result<TcpStream, String> {
@@ -52,7 +49,7 @@ pub async fn connected(proxy: SocketAddrV4, target: SocketAddrV4) -> Result<TcpS
 
 /// `VER CMD=CONNECT RSV ATYP=IPv4 DST.ADDR DST.PORT` (RFC 1928 §4).
 fn connect_request(target: SocketAddrV4) -> Vec<u8> {
-    [VERSION, CMD_CONNECT, RESERVED, ATYP_V4]
+    [VERSION, CONNECT, RESERVED, ATYP_V4]
         .into_iter()
         .chain(target.ip().octets())
         .chain(target.port().to_be_bytes())

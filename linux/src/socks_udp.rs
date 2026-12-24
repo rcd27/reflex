@@ -41,12 +41,7 @@ use tokio::task::JoinHandle;
 
 use reflex_core::socks_udp::{decapsulated, encapsulated, Decapsulated};
 
-const VERSION: u8 = 0x05;
-const METHOD_NO_AUTH: u8 = 0x00;
-const CMD_UDP_ASSOCIATE: u8 = 0x03;
-const ATYP_V4: u8 = 0x01;
-const RESERVED: u8 = 0x00;
-const REPLY_SUCCEEDED: u8 = 0x00;
+use reflex_core::socks5::{ATYP_V4, NO_AUTH, RESERVED, SUCCEEDED, UDP_ASSOCIATE, VERSION};
 /// Верхний предел UDP-датаграммы на проводе (RFC 791: IPv4-пакет ≤ 65535 байт минус заголовки).
 /// Не аллокация под запас, а разовый стековый буфер на приём одной датаграммы (MEM-выстёг: не
 /// склад ёмкостью на N штук, а размер ОДНОГО пакета).
@@ -241,14 +236,14 @@ async fn watch_control(mut control: TcpStream, closed: watch::Sender<bool>) {
 
 /// `VER=5, NMETHODS=1, METHODS=[NO_AUTH]` (RFC 1928 §3).
 pub(crate) fn greeting() -> [u8; 3] {
-    [VERSION, 1, METHOD_NO_AUTH]
+    reflex_core::socks5::greeting()
 }
 
 /// Ответ на greeting обязан принять именно no-auth: другого метода мы не предлагали, и сервер,
 /// требующий что-то ещё, не наш случай (`xray` без пароля отвечает `[5, 0]` всегда).
 pub(crate) fn accepted_no_auth(reply: [u8; 2]) -> Result<(), String> {
     match reply {
-        [VERSION, METHOD_NO_AUTH] => Ok(()),
+        [VERSION, NO_AUTH] => Ok(()),
         [version, method] => Err(format!(
             "SOCKS5: прокси отверг no-auth (версия {version}, метод {method:#x})"
         )),
@@ -258,7 +253,7 @@ pub(crate) fn accepted_no_auth(reply: [u8; 2]) -> Result<(), String> {
 /// `VER CMD=UDP_ASSOCIATE RSV ATYP=IPv4 DST.ADDR=0.0.0.0 DST.PORT=0` (RFC 1928 §4) — see докблок
 /// [`Association::opened`] про смысл нулевого адреса здесь (это не тот же нуль, что в BND-ответе).
 fn associate_request() -> Vec<u8> {
-    [VERSION, CMD_UDP_ASSOCIATE, RESERVED, ATYP_V4]
+    [VERSION, UDP_ASSOCIATE, RESERVED, ATYP_V4]
         .into_iter()
         .chain(Ipv4Addr::UNSPECIFIED.octets())
         .chain(0u16.to_be_bytes())
@@ -281,14 +276,14 @@ pub(crate) async fn read_reply(
         ))
     })?;
     match header {
-        [VERSION, REPLY_SUCCEEDED, _reserved, ATYP_V4] => {
+        [VERSION, SUCCEEDED, _reserved, ATYP_V4] => {
             let mut body = [0u8; 6];
             control.read_exact(&mut body).await.map_err(|err| {
                 Unopened::Torn(format!("SOCKS5 {command}: адрес ответа не прочитан: {err}"))
             })?;
             Ok(granted_relay(body, proxy))
         }
-        [VERSION, REPLY_SUCCEEDED, _reserved, other_atyp] => Err(Unopened::Torn(format!(
+        [VERSION, SUCCEEDED, _reserved, other_atyp] => Err(Unopened::Torn(format!(
             "SOCKS5 {command}: сервер ответил адресом вида {other_atyp:#x}, клиент понимает только IPv4"
         ))),
         [VERSION, rep, _reserved, _atyp] => Err(Unopened::Refused(rep)),
