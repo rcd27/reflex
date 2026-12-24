@@ -52,6 +52,32 @@ const REPLY_SUCCEEDED: u8 = 0x00;
 /// склад ёмкостью на N штук, а размер ОДНОГО пакета).
 const MAX_DATAGRAM: usize = 65_507;
 
+/// Чем не открылась связь с прокси. Отказ сервера отличён от обрыва: первый — честное «не умею»
+/// (у прокси выключен UDP — так отвечает `xray` с `udp: false`), второй — сбой самой связи, и
+/// решения по ним разные: на отказ бессмысленно повторять, обрыв лечится повтором.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unopened {
+    /// Сервер ответил отказом — `REP` из RFC 1928 §6.
+    Refused(u8),
+    /// Связь с прокси не сложилась или оборвалась; причина словами.
+    Torn(String),
+}
+
+impl std::fmt::Display for Unopened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unopened::Refused(rep) => write!(f, "SOCKS5: отказано сервером, REP={rep:#x}"),
+            Unopened::Torn(why) => f.write_str(why),
+        }
+    }
+}
+
+impl From<Unopened> for String {
+    fn from(unopened: Unopened) -> String {
+        unopened.to_string()
+    }
+}
+
 /// Открытая ассоциация UDP ASSOCIATE: TCP-связка управления (живёт фоновой задачей, см. докблок
 /// модуля) + UDP-сокет, уже `connect`-нутый на релей ([`granted_relay`]).
 pub struct Association {
@@ -69,35 +95,39 @@ impl Association {
     /// `0.0.0.0:0` в запросе — не магическое «порт 0 значит любой», а буквальное «адрес, с
     /// которого клиент будет слать датаграммы, ещё не известен» (RFC 1928 §7 разрешает это, если
     /// клиент не знает его заранее — здесь так и есть: адрес назначает ОС при `bind`).
-    pub async fn opened(proxy: SocketAddrV4) -> Result<Association, String> {
+    pub async fn opened(proxy: SocketAddrV4) -> Result<Association, Unopened> {
+        let torn = |what: &str| {
+            let what = what.to_owned();
+            move |err: std::io::Error| Unopened::Torn(format!("{what}: {err}"))
+        };
         let mut control = TcpStream::connect(SocketAddr::V4(proxy))
             .await
-            .map_err(|err| format!("SOCKS5: TCP к прокси {proxy} не поднят: {err}"))?;
+            .map_err(torn(&format!("SOCKS5: TCP к прокси {proxy} не поднят")))?;
 
         control
             .write_all(&greeting())
             .await
-            .map_err(|err| format!("SOCKS5: greeting не отправлен: {err}"))?;
+            .map_err(torn("SOCKS5: greeting не отправлен"))?;
         let mut method_reply = [0u8; 2];
         control
             .read_exact(&mut method_reply)
             .await
-            .map_err(|err| format!("SOCKS5: ответ на greeting не прочитан: {err}"))?;
-        accepted_no_auth(method_reply)?;
+            .map_err(torn("SOCKS5: ответ на greeting не прочитан"))?;
+        accepted_no_auth(method_reply).map_err(Unopened::Torn)?;
 
         control
             .write_all(&associate_request())
             .await
-            .map_err(|err| format!("SOCKS5 ASSOCIATE: запрос не отправлен: {err}"))?;
+            .map_err(torn("SOCKS5 ASSOCIATE: запрос не отправлен"))?;
         let relay = read_reply(&mut control, *proxy.ip(), "ASSOCIATE").await?;
 
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .await
-            .map_err(|err| format!("SOCKS5 UDP: локальный сокет не поднят: {err}"))?;
+            .map_err(torn("SOCKS5 UDP: локальный сокет не поднят"))?;
         socket
             .connect(relay)
             .await
-            .map_err(|err| format!("SOCKS5 UDP: connect к релею {relay} не удался: {err}"))?;
+            .map_err(torn(&format!("SOCKS5 UDP: connect к релею {relay} не удался")))?;
 
         let (closed_tx, closed_rx) = watch::channel(false);
         let watcher = tokio::spawn(watch_control(control, closed_tx));
@@ -248,30 +278,28 @@ pub(crate) async fn read_reply(
     control: &mut TcpStream,
     proxy: Ipv4Addr,
     command: &str,
-) -> Result<SocketAddrV4, String> {
+) -> Result<SocketAddrV4, Unopened> {
     let mut header = [0u8; 4];
-    control
-        .read_exact(&mut header)
-        .await
-        .map_err(|err| format!("SOCKS5 {command}: заголовок ответа не прочитан: {err}"))?;
+    control.read_exact(&mut header).await.map_err(|err| {
+        Unopened::Torn(format!(
+            "SOCKS5 {command}: заголовок ответа не прочитан: {err}"
+        ))
+    })?;
     match header {
         [VERSION, REPLY_SUCCEEDED, _reserved, ATYP_V4] => {
             let mut body = [0u8; 6];
-            control
-                .read_exact(&mut body)
-                .await
-                .map_err(|err| format!("SOCKS5 {command}: адрес ответа не прочитан: {err}"))?;
+            control.read_exact(&mut body).await.map_err(|err| {
+                Unopened::Torn(format!("SOCKS5 {command}: адрес ответа не прочитан: {err}"))
+            })?;
             Ok(granted_relay(body, proxy))
         }
-        [VERSION, REPLY_SUCCEEDED, _reserved, other_atyp] => Err(format!(
+        [VERSION, REPLY_SUCCEEDED, _reserved, other_atyp] => Err(Unopened::Torn(format!(
             "SOCKS5 {command}: сервер ответил адресом вида {other_atyp:#x}, клиент понимает только IPv4"
-        )),
-        [VERSION, rep, _reserved, _atyp] => {
-            Err(format!("SOCKS5 {command} отказан сервером, REP={rep:#x}"))
-        }
-        [version, _rep, _reserved, _atyp] => Err(format!(
+        ))),
+        [VERSION, rep, _reserved, _atyp] => Err(Unopened::Refused(rep)),
+        [version, _rep, _reserved, _atyp] => Err(Unopened::Torn(format!(
             "SOCKS5: неожиданная версия протокола в ответе {command} ({version})"
-        )),
+        ))),
     }
 }
 

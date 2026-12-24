@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
-use reflex_linux::socks_udp::Association;
+use reflex_linux::socks_udp::{Association, Unopened};
 
 /// Поддельный SOCKS5-сервер: greeting (no-auth) → ASSOCIATE → BND `0.0.0.0:<порт своего UDP>`.
 /// Возвращает адрес, на котором слушает управляющий TCP, и адрес UDP-релея (для сверки datagram).
@@ -58,6 +58,31 @@ async fn handshake(mut control: TcpStream, relay_port: u16) -> TcpStream {
     reply.extend_from_slice(&relay_port.to_be_bytes());
     control.write_all(&reply).await.expect("associate reply");
     control
+}
+
+/// Прокси с выключенным UDP (`xray` с `udp: false`) отвечает на ASSOCIATE отказом `REP=7` —
+/// клиент обязан назвать это отказом, а не обрывом: повторять отказ бессмысленно.
+#[tokio::test]
+async fn a_refusing_proxy_is_told_from_a_broken_one() {
+    let (proxy, _relay, control_listener) = fake_server().await;
+    let refused = tokio::spawn(async move {
+        let (mut control, _peer) = control_listener.accept().await.expect("accept control");
+        let mut greeting = [0u8; 3];
+        control.read_exact(&mut greeting).await.expect("greeting");
+        control.write_all(&[0x05, 0x00]).await.expect("method reply");
+        let mut associate = [0u8; 10];
+        control.read_exact(&mut associate).await.expect("associate");
+        control
+            .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+            .await
+            .expect("refusal");
+        control
+    });
+    let opened = tokio::time::timeout(Duration::from_secs(2), Association::opened(proxy))
+        .await
+        .expect("opened() не должен висеть");
+    assert_eq!(opened.err(), Some(Unopened::Refused(0x07)));
+    drop(refused.await.expect("сервер"));
 }
 
 #[tokio::test]
