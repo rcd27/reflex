@@ -203,19 +203,10 @@ async fn closing_the_control_connection_kills_the_association() {
     );
 }
 
-/// STUN Binding Request (RFC 5389 §6): TYPE=0x0001, LENGTH=0, MAGIC COOKIE=0x2112A442, 12 байт
-/// transaction id. Годится любым содержимым — сервер его не проверяет по значению.
+/// STUN Binding Request (RFC 5389 §6) — из грамматики core; transaction id годится любой: сервер
+/// его не проверяет по значению, а лишь возвращает.
 fn stun_binding_request() -> Vec<u8> {
-    let mut request = vec![0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42];
-    request.extend(std::iter::repeat_with(rand_byte).take(12));
-    request
-}
-
-/// Без внешней зависимости на `rand` ради двенадцати байт одного живого теста: адрес процесса как
-/// источник разброса достаточен — transaction id не обязан быть криптографически случайным.
-fn rand_byte() -> u8 {
-    let addr = &stun_binding_request as *const _ as usize;
-    (addr ^ std::time::Instant::now().elapsed().as_nanos() as usize) as u8
+    reflex_core::stun::binding([0x6e; 12])
 }
 
 /// ЖИВОЙ ПРОГОН: настоящий `xray` на dev-машине (см. бриф задачи 3), STUN к серверу Telegram-
@@ -246,9 +237,9 @@ async fn association_reaches_a_real_stun_server_through_xray() {
     );
     assert!(payload.len() >= 20, "STUN-заголовок сам по себе 20 байт");
     assert_eq!(
-        &payload[4..8],
-        &[0x21, 0x12, 0xA4, 0x42],
-        "magic cookie обязан вернуться как есть"
+        reflex_core::stun::reply(&[0x6e; 12], &payload),
+        reflex_core::stun::Reply::Ours,
+        "ответ обязан быть ответом Binding на наш запрос"
     );
 }
 

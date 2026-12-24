@@ -39,6 +39,7 @@ pub mod serves;
 // через xray. Не под фичей: зависимостей нет, только `std::net`.
 pub mod socks5;
 pub mod socks_udp;
+pub mod stun;
 // СКЛЕЙКА ПО СДВИГАМ — один закон на QUIC и на TLS поверх TCP. Не под фичей: зависимостей нет, а
 // нужен он обоим.
 pub mod splice;
