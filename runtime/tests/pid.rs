@@ -117,7 +117,7 @@ fn a_late_opener_and_a_new_acquirer_never_both_own() {
 #[test]
 fn an_unreadable_lock_is_unknown_not_absent() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let root = std::fs::metadata("/proc/self").map_or(false, |m| m.uid() == 0);
+    let root = std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0);
     if root {
         return; // root открывает файл и без прав — проверять нечего.
     }
