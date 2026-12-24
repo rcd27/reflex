@@ -16,18 +16,46 @@ use crate::disclosure::{joined_with, Disclosed};
 use crate::mealy::Mealy;
 use crate::splice::by_offset;
 use crate::tls::{self, Ech, RecordNeed};
+use crate::types::{TcpFlags, TcpSegment};
 use crate::word::{Conversation, Word};
 use crate::{quic, stun};
 
 /// Голова разговора от КЛИЕНТА. Байты владеются: у `Mealy::In` своего лайфтайма нет.
+///
+/// Начало потока называет только `SYN`. Соседям (sing-box, mihomo) оно не нужно — они читают сокет,
+/// и поток им уже упорядочил стек; пассивный сниф видит сегменты в порядке провода, и первый
+/// пришедший не обязан быть первым в потоке. Принять его за начало значило сделать вердикт
+/// зависящим от порядка прихода (закон `core/tests/sniff_laws.rs`): середина потока объявлялась
+/// «не TLS» навсегда.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Head {
+    /// `SYN` клиента: поток начнётся с `seq + 1`.
+    Opened {
+        seq: u32,
+    },
     /// Сегмент потока; `seq` — номер его первого байта, по нему куски встают на место.
     Stream {
         seq: u32,
         bytes: Vec<u8>,
     },
     Datagram(Vec<u8>),
+}
+
+impl Head {
+    /// Сегмент клиента — в голову: `SYN` без `ACK` открывает поток, сегмент с данными его несёт,
+    /// прочее (чистые подтверждения) головы не несёт. Одна проекция на всех краёв: правило «что
+    /// считать открытием», выведенное каждым у себя, разошлось бы молча.
+    pub fn of_segment(segment: TcpSegment) -> Option<Head> {
+        let opens = segment.flags.contains(TcpFlags::SYN) && !segment.flags.contains(TcpFlags::ACK);
+        match (opens, segment.payload.is_empty()) {
+            (true, _) => Some(Head::Opened { seq: segment.seq }),
+            (false, false) => Some(Head::Stream {
+                seq: segment.seq,
+                bytes: segment.payload,
+            }),
+            (false, true) => None,
+        }
+    }
 }
 
 /// Вид провода — `Protocol` у sing-box. Только то, что ядро узнаёт своими разборщиками.
@@ -86,6 +114,13 @@ fn joined(known: Heard, said: Heard) -> Heard {
 /// (`reflex_engine::talk`): Chrome кладёт `ClientHello` в два `Initial`.
 const PATIENCE: u32 = 3;
 
+/// Сколько клиентских датаграмм сниф смотрит, прежде чем закрыть копилку. У UDP нет открытия: провод
+/// вправе переставить датаграммы, и `Initial` может прийти после пакета, который QUIC не узнаёт.
+/// Молчание, объявленное раньше этой глубины, остаётся поднимаемым (`Silent ⊑ Spoken`); закрыть
+/// копилку на первом же чужом пакете значило сделать итог зависящим от порядка прихода. Глубина
+/// перестановки UDP на пути — единицы позиций; шестнадцать берутся с запасом.
+const DEPTH: u32 = 16;
+
 /// Потолок копимого потока: приветствие не длиннее одной TLS-записи (2^14 + 5). Дыра, не закрытая
 /// до потолка, значит, что недостающего куска мы не увидим, — разговор молчит об имени.
 const RECORD_MAX: usize = (1 << 14) + 5;
@@ -94,8 +129,9 @@ const RECORD_MAX: usize = (1 << 14) + 5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Gathered {
     Fresh,
+    /// Начало потока известно — первый байт за `SYN`.
     Stream {
-        first: u32,
+        start: u32,
         pieces: Vec<(u64, Vec<u8>)>,
     },
     Datagrams {
@@ -161,48 +197,55 @@ impl Mealy for Sniff {
 fn gather(gathered: Gathered, head: Head) -> (Gathered, Heard) {
     match (gathered, head) {
         (Gathered::Settled, _) => (Gathered::Settled, unheard()),
-        (Gathered::Fresh, Head::Stream { seq, bytes }) => stream(seq, vec![(0, bytes)]),
-        (Gathered::Stream { first, pieces }, Head::Stream { seq, bytes }) => {
-            stream(first, placed(pieces, first, seq, bytes))
+        (Gathered::Fresh, Head::Opened { seq }) => stream(seq.wrapping_add(1), Vec::new()),
+        // Сегмент без виденного начала: о голове не сказано ничего, и это слепота, а не молчание
+        // разговора, — знание остаётся ⊥.
+        (Gathered::Fresh, Head::Stream { .. }) => (Gathered::Fresh, unheard()),
+        (Gathered::Stream { start, pieces }, Head::Stream { seq, bytes }) => {
+            stream(start, placed(pieces, start, seq, bytes))
         }
+        // Повтор `SYN`: начало то же.
+        (kept @ Gathered::Stream { .. }, Head::Opened { .. }) => (kept, unheard()),
         (Gathered::Fresh, Head::Datagram(datagram)) => datagrams(Vec::new(), 0, &datagram),
         (Gathered::Datagrams { crypto, seen }, Head::Datagram(datagram)) => {
             datagrams(crypto, seen, &datagram)
         }
         // Поток и датаграмма под одним ключом — ключ спутан у вызывающего; копилку не трогаем.
         (kept @ Gathered::Stream { .. }, Head::Datagram(_))
-        | (kept @ Gathered::Datagrams { .. }, Head::Stream { .. }) => (kept, unheard()),
+        | (kept @ Gathered::Datagrams { .. }, Head::Stream { .. })
+        | (kept @ Gathered::Datagrams { .. }, Head::Opened { .. }) => (kept, unheard()),
     }
 }
 
-/// Сегмент на своё место от первого виденного. Раньше первого — не кладётся: дыра в начале
-/// обрывает склейку, и это законный исход, а не потеря (см. [`crate::splice`]).
+/// Сегмент на свой сдвиг от начала потока. До начала байтов потока не бывает — такой сегмент
+/// чужой (`seq` из другого разговора под тем же ключом) и не кладётся.
 fn placed(
     pieces: Vec<(u64, Vec<u8>)>,
-    first: u32,
+    start: u32,
     seq: u32,
     bytes: Vec<u8>,
 ) -> Vec<(u64, Vec<u8>)> {
-    let offset = seq.wrapping_sub(first);
+    let offset = seq.wrapping_sub(start);
     match offset < u32::MAX / 2 {
         true => pieces.into_iter().chain([(offset as u64, bytes)]).collect(),
         false => pieces,
     }
 }
 
-fn stream(first: u32, pieces: Vec<(u64, Vec<u8>)>) -> (Gathered, Heard) {
+fn stream(start: u32, pieces: Vec<(u64, Vec<u8>)>) -> (Gathered, Heard) {
     let glued = by_offset(&pieces);
     match tls::record_need(&glued) {
         RecordNeed::Complete => (Gathered::Settled, hello(&glued, client_hello(&glued))),
         RecordNeed::NotTls => (Gathered::Settled, silent()),
-        RecordNeed::More { .. } => {
-            let stored: usize = pieces.iter().map(|(_, bytes)| bytes.len()).sum();
-            match stored > RECORD_MAX {
-                true => (Gathered::Settled, silent()),
-                false => (Gathered::Stream { first, pieces }, unheard()),
-            }
-        }
+        RecordNeed::More { .. } => match stored(&pieces) > RECORD_MAX {
+            true => (Gathered::Settled, silent()),
+            false => (Gathered::Stream { start, pieces }, unheard()),
+        },
     }
+}
+
+fn stored(pieces: &[(u64, Vec<u8>)]) -> usize {
+    pieces.iter().map(|(_, bytes)| bytes.len()).sum()
 }
 
 /// Запись прочитана целиком — TLS ли это вообще. Рукопожатие, но не `ClientHello`, о виде
@@ -230,42 +273,47 @@ fn hello(record: &[u8], wire: Disclosed<Wire>) -> Heard {
 }
 
 fn datagrams(crypto: Vec<(u64, Vec<u8>)>, seen: u32, datagram: &[u8]) -> (Gathered, Heard) {
-    let fresh = quic::crypto_of(datagram);
-    match (stun::carries(datagram), fresh.is_empty(), crypto.is_empty()) {
-        (true, _, _) => (
+    let crypto: Vec<(u64, Vec<u8>)> = crypto
+        .into_iter()
+        .chain(quic::crypto_of(datagram))
+        .collect();
+    let seen = seen + 1;
+    match (stun::carries(datagram), crypto.is_empty()) {
+        (true, _) => (
             Gathered::Settled,
             Heard {
                 wire: Disclosed::Spoken(Wire::Stun),
                 host: Disclosed::Silent,
             },
         ),
-        // Ни STUN, ни `Initial`, и QUIC до сих пор не было — не тот протокол.
-        (false, true, true) => (Gathered::Settled, silent()),
-        (false, _, _) => initials(crypto.into_iter().chain(fresh).collect(), seen + 1),
+        // Ни STUN, ни `Initial` пока не было — молчит, но копилка открыта до глубины.
+        (false, true) => (gathering(crypto, seen), silent()),
+        (false, false) => initials(crypto, seen),
     }
 }
 
-/// QUIC узнан по расшифрованному `Initial`; имя ждёт, пока куски `CRYPTO` не сложатся.
+/// Копить дальше или закрыть: глубина либо потолок записи.
+fn gathering(crypto: Vec<(u64, Vec<u8>)>, seen: u32) -> Gathered {
+    match seen >= DEPTH || stored(&crypto) > RECORD_MAX {
+        true => Gathered::Settled,
+        false => Gathered::Datagrams { crypto, seen },
+    }
+}
+
+/// QUIC узнан по расшифрованному `Initial`; имя ждёт, пока куски `CRYPTO` не сложатся. Терпение
+/// объявляет `Silent`, но копить не перестаёт: кусок, пришедший позже (повтор, перестановка), обязан
+/// поднять знание.
 fn initials(crypto: Vec<(u64, Vec<u8>)>, seen: u32) -> (Gathered, Heard) {
     let quic = Disclosed::Spoken(Wire::Quic);
     match quic::hello_of(&crypto).filter(|record| tls::sni(record).is_some()) {
         Some(record) => (Gathered::Settled, hello(&record, quic)),
-        None => match seen >= PATIENCE {
-            true => (
-                Gathered::Settled,
-                Heard {
-                    wire: quic,
-                    host: Disclosed::Silent,
-                },
-            ),
-            false => (
-                Gathered::Datagrams { crypto, seen },
-                Heard {
-                    wire: quic,
-                    host: Disclosed::Awaited,
-                },
-            ),
-        },
+        None => {
+            let host = match seen >= PATIENCE {
+                true => Disclosed::Silent,
+                false => Disclosed::Awaited,
+            };
+            (gathering(crypto, seen), Heard { wire: quic, host })
+        }
     }
 }
 
@@ -312,6 +360,7 @@ mod tests {
         let (a, rest) = hello.split_at(7);
         let (b, c) = rest.split_at(20);
         let heard = fed(vec![
+            Head::Opened { seq: 999 },
             Head::Stream {
                 seq: 1000,
                 bytes: a.to_vec(),
@@ -339,20 +388,26 @@ mod tests {
     #[test]
     fn half_a_hello_is_awaited() {
         let hello = tls::build_client_hello("example.org");
-        let heard = fed(vec![Head::Stream {
-            seq: 1,
-            bytes: hello[..10].to_vec(),
-        }]);
+        let heard = fed(vec![
+            Head::Opened { seq: 0 },
+            Head::Stream {
+                seq: 1,
+                bytes: hello[..10].to_vec(),
+            },
+        ]);
         assert_eq!(heard, unheard());
     }
 
     /// Обфусцированный провод (MTProto, голые байты) — обе оси молчат, имени не выдумываем.
     #[test]
     fn an_obfuscated_stream_is_silent() {
-        let heard = fed(vec![Head::Stream {
-            seq: 1,
-            bytes: vec![0xef, 0x3a, 0x91, 0x02, 0x7c, 0x00],
-        }]);
+        let heard = fed(vec![
+            Head::Opened { seq: 0 },
+            Head::Stream {
+                seq: 1,
+                bytes: vec![0xef, 0x3a, 0x91, 0x02, 0x7c, 0x00],
+            },
+        ]);
         assert_eq!(heard, silent());
     }
 
@@ -361,6 +416,7 @@ mod tests {
     fn data_after_the_hello_changes_nothing() {
         let hello = tls::build_client_hello("example.org");
         let after = fed(vec![
+            Head::Opened { seq: 0 },
             Head::Stream {
                 seq: 1,
                 bytes: hello.clone(),
@@ -372,11 +428,26 @@ mod tests {
         ]);
         assert_eq!(
             after,
-            fed(vec![Head::Stream {
-                seq: 1,
-                bytes: hello
-            }])
+            fed(vec![
+                Head::Opened { seq: 0 },
+                Head::Stream {
+                    seq: 1,
+                    bytes: hello
+                }
+            ])
         );
+    }
+
+    /// Сегмент без виденного `SYN` не говорит ни «TLS», ни «не TLS»: начала мы не видели, и
+    /// середина потока за голову не принимается.
+    #[test]
+    fn a_stream_without_its_opening_is_awaited() {
+        let hello = tls::build_client_hello("example.org");
+        let heard = fed(vec![Head::Stream {
+            seq: 1,
+            bytes: hello,
+        }]);
+        assert_eq!(heard, unheard());
     }
 
     /// Привязка STUN узнаётся видом провода, имени у неё нет — как у sing-box.
@@ -390,10 +461,13 @@ mod tests {
     /// Признак ECH едет с именем: оно может оказаться внешним.
     #[test]
     fn an_offered_ech_rides_with_the_name() {
-        let heard = fed(vec![Head::Stream {
-            seq: 1,
-            bytes: with_ech(&tls::build_client_hello("cloudflare-ech.com")),
-        }]);
+        let heard = fed(vec![
+            Head::Opened { seq: 0 },
+            Head::Stream {
+                seq: 1,
+                bytes: with_ech(&tls::build_client_hello("cloudflare-ech.com")),
+            },
+        ]);
         assert_eq!(
             heard.host,
             Disclosed::Spoken(Host {
@@ -406,10 +480,13 @@ mod tests {
     /// Сниф главнее карты адреса; карта — только там, где разговор не назвался.
     #[test]
     fn the_sniff_overrules_the_address_map() {
-        let spoken = fed(vec![Head::Stream {
-            seq: 1,
-            bytes: tls::build_client_hello("a.example"),
-        }]);
+        let spoken = fed(vec![
+            Head::Opened { seq: 0 },
+            Head::Stream {
+                seq: 1,
+                bytes: tls::build_client_hello("a.example"),
+            },
+        ]);
         assert!(
             matches!(named(&spoken, Some("b.example")), Name::Sniffed(host) if &*host.name == "a.example")
         );

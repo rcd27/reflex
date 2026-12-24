@@ -1,0 +1,282 @@
+//! СНИФ ПОД ЗАКОНАМИ РЕШЁТКИ. `Heard` — две оси `Disclosed`, и машина, их растящая, обязана держать
+//! те же три закона, что сама решётка (`core/tests/disclosure.rs`): знание не убывает, повтор не
+//! событие, порядок прихода не влияет. Проверяется МАШИНА на живом проводе, а не соединение на
+//! таблице: соединение законно по построению, вопрос — не ломает ли его копилка перед ним.
+#![cfg(all(feature = "sniff", feature = "pcap"))]
+
+use std::net::Ipv4Addr;
+use std::time::Instant;
+
+use reflex_core::detector::DetectorEvent;
+use reflex_core::disclosure::Disclosed;
+use reflex_core::mealy::Mealy;
+use reflex_core::pcap;
+use reflex_core::sniff::{Head, Heard, Sniff};
+use reflex_core::splice::by_offset;
+use reflex_core::tls;
+use reflex_core::types::{IpProtocol, Ipv4Packet, TcpSegment, UdpDatagram};
+
+/// Головы одного разговора к цели, в порядке записи.
+fn heads(wire: &[u8], target: Ipv4Addr) -> Vec<Head> {
+    let (frames, _) = pcap::read(wire, Instant::now());
+    frames
+        .iter()
+        .filter_map(|frame| Ipv4Packet::parse(frame.network()))
+        .filter(|ip| ip.dst == target)
+        .filter_map(|ip| match ip.protocol {
+            IpProtocol::Tcp => {
+                TcpSegment::parse(&ip.payload, ip.src, ip.dst, ip.ttl).and_then(Head::of_segment)
+            }
+            IpProtocol::Udp => UdpDatagram::parse(&ip.payload, ip.src, ip.dst, ip.ttl)
+                .map(|datagram| Head::Datagram(datagram.payload)),
+            IpProtocol::Icmp | IpProtocol::Other(_) => None,
+        })
+        .collect()
+}
+
+/// Знание после каждого шага.
+fn trace(heads: &[Head]) -> Vec<Heard> {
+    let at = Instant::now();
+    heads
+        .iter()
+        .scan(Sniff::new(), |sniff, head| {
+            let (next, _, ()) = sniff.clone().step(DetectorEvent::Packet {
+                input: head.clone(),
+                at,
+            });
+            *sniff = next;
+            Some(sniff.heard().clone())
+        })
+        .collect()
+}
+
+fn last(heads: &[Head]) -> Heard {
+    trace(heads)
+        .pop()
+        .unwrap_or_else(reflex_core::sniff::unheard)
+}
+
+fn rung<T>(disclosed: &Disclosed<T>) -> u8 {
+    match disclosed {
+        Disclosed::Awaited => 0,
+        Disclosed::Silent => 1,
+        Disclosed::Spoken(_) => 2,
+    }
+}
+
+/// `a ⊑ b` по оси: ступень не ниже, а сказанное значение не меняется.
+fn below<T: PartialEq>(a: &Disclosed<T>, b: &Disclosed<T>) -> bool {
+    match (a, b) {
+        (Disclosed::Spoken(x), Disclosed::Spoken(y)) => x == y,
+        (a, b) => rung(a) <= rung(b),
+    }
+}
+
+/// Детерминированные перестановки: разворот и перемешивания линейным конгруэнтным датчиком.
+/// `SYN` остаётся впереди — не уступка, а причинность: данных TCP раньше своего открытия на проводе
+/// не бывает (сервер не подтвердит их до рукопожатия). Переставляется всё, что провод переставить
+/// вправе.
+fn shuffles(heads: &[Head]) -> Vec<Vec<Head>> {
+    let (opening, rest): (Vec<Head>, Vec<Head>) = heads
+        .iter()
+        .cloned()
+        .partition(|head| matches!(head, Head::Opened { .. }));
+    let reversed: Vec<Head> = rest.iter().rev().cloned().collect();
+    let mixed = (1u64..=16).map(|seed| {
+        let keyed: std::collections::BTreeMap<(u64, usize), Head> = rest
+            .iter()
+            .enumerate()
+            .map(|(n, head)| {
+                let key = (seed.wrapping_mul(6364136223846793005))
+                    .wrapping_add((n as u64).wrapping_mul(1442695040888963407))
+                    .rotate_left(17);
+                ((key, n), head.clone())
+            })
+            .collect();
+        keyed.into_values().collect::<Vec<Head>>()
+    });
+    std::iter::once(reversed)
+        .chain(mixed)
+        .map(|order| opening.iter().cloned().chain(order).collect())
+        .collect()
+}
+
+fn chrome() -> Vec<Head> {
+    heads(
+        include_bytes!("fixtures/sniff/chrome_hello.pcap"),
+        Ipv4Addr::new(185, 15, 59, 224),
+    )
+}
+
+fn quic() -> Vec<Head> {
+    heads(
+        include_bytes!("fixtures/sniff/quic_drop.pcap"),
+        Ipv4Addr::new(142, 251, 155, 119),
+    )
+}
+
+/// QUIC с хвостом разговора: за `Initial` идут Handshake и короткие пакеты, которых сниф не узнаёт.
+/// Перестановка ставит их первыми — QUIC обязан остаться узнанным.
+fn quic_with_its_tail() -> Vec<Head> {
+    heads(
+        include_bytes!("fixtures/sniff/quic_own.pcap"),
+        Ipv4Addr::new(10, 77, 0, 20),
+    )
+}
+
+/// Граница первого пакета датаграммы QUIC (длинный заголовок, RFC 9000 §17.2).
+fn first_packet_end(datagram: &[u8]) -> usize {
+    let varint = |at: usize| -> (usize, usize) {
+        let size = 1usize << (datagram[at] >> 6);
+        let value = datagram[at + 1..at + size]
+            .iter()
+            .fold(usize::from(datagram[at] & 0x3f), |acc, b| {
+                acc << 8 | usize::from(*b)
+            });
+        (value, size)
+    };
+    let scid_at = 6 + usize::from(datagram[5]);
+    let token_at = scid_at + 1 + usize::from(datagram[scid_at]);
+    let (token, token_size) = varint(token_at);
+    let length_at = token_at + token_size + token;
+    let (length, length_size) = varint(length_at);
+    length_at + length_size + length
+}
+
+/// Приветствие в двух датаграммах, как у Chrome: настоящая датаграмма `quic_drop` разрезана по
+/// границе двух слитых `Initial`, а между половинами три пакета, которых сниф не узнаёт. Терпение
+/// истекает раньше второй половины в части перестановок — имя всё равно обязано сложиться.
+fn initials_apart() -> Vec<Head> {
+    let whole = match quic().into_iter().next() {
+        Some(Head::Datagram(bytes)) => bytes,
+        Some(Head::Stream { .. }) | Some(Head::Opened { .. }) | None => Vec::new(),
+    };
+    let (first, second) = whole.split_at(first_packet_end(&whole));
+    let stranger = |n: u8| Head::Datagram(vec![0x40, n, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    vec![
+        Head::Datagram(first.to_vec()),
+        stranger(1),
+        stranger(2),
+        stranger(3),
+        Head::Datagram(second.to_vec()),
+    ]
+}
+
+/// Приветствие, разрезанное на куски по 16 байт, — разговор, где голова не одна.
+fn split_hello() -> Vec<Head> {
+    let hello = tls::build_client_hello("example.org");
+    std::iter::once(Head::Opened { seq: 4999 })
+        .chain(hello.chunks(16).enumerate().map(|(n, chunk)| Head::Stream {
+            seq: 5000 + (n * 16) as u32,
+            bytes: chunk.to_vec(),
+        }))
+        .collect()
+}
+
+fn wires() -> Vec<(&'static str, Vec<Head>)> {
+    vec![
+        ("chrome_hello", chrome()),
+        ("quic_drop", quic()),
+        ("split_hello", split_hello()),
+        ("quic_with_its_tail", quic_with_its_tail()),
+        ("initials_apart", initials_apart()),
+    ]
+}
+
+/// Записи, на которых стоят законы, называются: закон, верный на пустом знании, вакуумен.
+#[test]
+fn every_wire_is_named() {
+    let expected = [
+        ("chrome_hello", "wikipedia.org"),
+        ("quic_drop", "www.google.com"),
+        ("split_hello", "example.org"),
+        ("quic_with_its_tail", "target.lab"),
+        ("initials_apart", "www.google.com"),
+    ];
+    wires()
+        .into_iter()
+        .zip(expected)
+        .for_each(|((name, heads), (_, host))| match last(&heads).host {
+            Disclosed::Spoken(spoken) => assert_eq!(&*spoken.name, host, "{name}"),
+            other => panic!("{name}: имени нет — {other:?}"),
+        });
+}
+
+/// ЗАКОН 1: знание не убывает ни на одном шаге.
+#[test]
+fn knowledge_never_decreases_along_the_wire() {
+    wires().into_iter().for_each(|(name, heads)| {
+        let steps = trace(&heads);
+        steps.windows(2).for_each(|pair| {
+            assert!(
+                below(&pair[0].wire, &pair[1].wire) && below(&pair[0].host, &pair[1].host),
+                "{name}: {:?} → {:?} — знание убыло",
+                pair[0],
+                pair[1]
+            )
+        })
+    });
+}
+
+/// ЗАКОН 2: повтор не событие — каждый пакет дважды даёт то же знание.
+#[test]
+fn every_packet_twice_is_the_same_wire() {
+    wires().into_iter().for_each(|(name, heads)| {
+        let twice: Vec<Head> = heads.iter().flat_map(|h| [h.clone(), h.clone()]).collect();
+        assert_eq!(last(&twice), last(&heads), "{name}: повтор изменил знание");
+    });
+}
+
+/// ЗАКОН 3: порядок прихода не влияет.
+#[test]
+fn the_order_of_arrival_does_not_matter() {
+    wires().into_iter().for_each(|(name, heads)| {
+        let straight = last(&heads);
+        shuffles(&heads)
+            .iter()
+            .enumerate()
+            .for_each(|(n, shuffled)| {
+                assert_eq!(
+                    last(shuffled),
+                    straight,
+                    "{name}: перестановка {n} дала другое знание"
+                )
+            });
+    });
+}
+
+/// Склейка: результат не зависит от порядка кусков, нарезанных из одного потока внахлёст.
+#[test]
+fn the_splice_does_not_depend_on_arrival() {
+    let stream: Vec<u8> = (0u16..600).map(|n| (n * 7 % 251) as u8).collect();
+    let cut = |step: usize, width: usize| -> Vec<(u64, Vec<u8>)> {
+        (0..stream.len())
+            .step_by(step)
+            .map(|at| {
+                (
+                    at as u64,
+                    stream[at..(at + width).min(stream.len())].to_vec(),
+                )
+            })
+            .collect()
+    };
+    let pieces: Vec<(u64, Vec<u8>)> = cut(50, 50).into_iter().chain(cut(37, 80)).collect();
+    let as_heads: Vec<Head> = pieces
+        .iter()
+        .map(|(at, bytes)| Head::Stream {
+            seq: *at as u32,
+            bytes: bytes.clone(),
+        })
+        .collect();
+    shuffles(&as_heads).into_iter().for_each(|shuffled| {
+        let reordered: Vec<(u64, Vec<u8>)> = shuffled
+            .into_iter()
+            .map(|head| match head {
+                Head::Stream { seq, bytes } => (seq as u64, bytes),
+                Head::Datagram(bytes) => (0, bytes),
+                Head::Opened { seq } => (seq as u64, Vec::new()),
+            })
+            .collect();
+        assert_eq!(by_offset(&reordered), stream);
+    });
+}

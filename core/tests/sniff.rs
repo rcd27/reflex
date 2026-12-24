@@ -24,15 +24,12 @@ fn heads(wire: &[u8], target: Ipv4Addr) -> Vec<(Flow, Head, Instant)> {
         .filter_map(|frame| Ipv4Packet::parse(frame.network()).map(|ip| (frame.at, ip)))
         .filter(|(_, ip)| ip.dst == target)
         .filter_map(|(at, ip)| match ip.protocol {
-            IpProtocol::Tcp => TcpSegment::parse(&ip.payload, ip.src, ip.dst, ip.ttl)
-                .filter(|segment| !segment.payload.is_empty())
-                .map(|segment| {
-                    let head = Head::Stream {
-                        seq: segment.seq,
-                        bytes: segment.payload,
-                    };
-                    (segment.flow, head, at)
-                }),
+            IpProtocol::Tcp => {
+                TcpSegment::parse(&ip.payload, ip.src, ip.dst, ip.ttl).and_then(|segment| {
+                    let flow = segment.flow;
+                    Head::of_segment(segment).map(|head| (flow, head, at))
+                })
+            }
             IpProtocol::Udp => UdpDatagram::parse(&ip.payload, ip.src, ip.dst, ip.ttl)
                 .map(|datagram| (datagram.flow, Head::Datagram(datagram.payload), at)),
             IpProtocol::Icmp | IpProtocol::Other(_) => None,
