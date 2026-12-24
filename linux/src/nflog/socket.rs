@@ -3,7 +3,9 @@
 //! величиной, иначе потерянные копии прочтутся как тишина сети (b4 его глушит и считает потери
 //! только по номерам — номер же не видит копий, потерянных пачкой в конце окна).
 
-use libc::{c_int, c_void, close, poll, pollfd, recv, send, socket, AF_NETLINK, POLLIN, SOCK_RAW};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+use libc::{c_int, c_void, poll, pollfd, recv, send, socket, AF_NETLINK, POLLIN, SOCK_RAW};
 
 use super::wire::{
     bind_request, flags_request, logged_of, missed, mode_request, Attach, Copy, Logged,
@@ -52,8 +54,13 @@ pub enum Taken {
 /// между двумя номерами, и помнить предыдущий обязан тот, кто принимает. `early` — копии, пришедшие
 /// раньше подтверждения конфигурации: группа привязана первым сообщением, и ядро с этого мига
 /// уже копирует.
+///
+/// Дескриптор — `OwnedFd`, а не число: сокет пересобирается по ходу настройки (`..self`), и число
+/// копировалось бы в новую сборку, пока старая закрывала его в своём `Drop`, — первая же отправка
+/// после этого получала `EBADF` (живой прогон 24.12.2026). Владение копировать нельзя, только
+/// переместить.
 pub struct LogSocket {
-    fd: c_int,
+    fd: OwnedFd,
     attach: Attach,
     last: Option<u32>,
     early: Vec<Copy>,
@@ -68,7 +75,7 @@ impl LogSocket {
         match LogSocket::opened(group, copy_range, Attach::SeqAndConntrack) {
             // Ровно этим кодом ядро отказывает в `CONNTRACK` без склейки (`nfulnl_recv_config`).
             // Прочие отказы (`EPERM` без прав, занятая группа) — не про conntrack, и второй заход
-            // соврал бы о причине. Сокет, получивший отказ, уже закрыт (`Drop`).
+            // соврал бы о причине. Сокет, получивший отказ, уже закрыт (`OwnedFd`).
             Err(LogError::Kernel(code)) if code == -libc::EOPNOTSUPP => {
                 LogSocket::opened(group, copy_range, Attach::Seq)
             }
@@ -77,11 +84,12 @@ impl LogSocket {
     }
 
     fn opened(group: u16, copy_range: u32, attach: Attach) -> Result<LogSocket, LogError> {
-        let fd = unsafe { socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER) };
-        match fd < 0 {
+        let raw = unsafe { socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER) };
+        match raw < 0 {
             true => Err(LogError::Socket(errno())),
             false => LogSocket {
-                fd,
+                // Свежий дескриптор от `socket`, ничей больше.
+                fd: unsafe { OwnedFd::from_raw_fd(raw) },
                 attach,
                 last: None,
                 early: Vec::new(),
@@ -100,7 +108,14 @@ impl LogSocket {
     /// Послать конфигурацию и дождаться подтверждения. Копии, пришедшие раньше него, не теряются —
     /// откладываются до первого приёма.
     fn configured(self, message: &[u8]) -> Result<LogSocket, LogError> {
-        match unsafe { send(self.fd, message.as_ptr() as *const c_void, message.len(), 0) } {
+        match unsafe {
+            send(
+                self.fd.as_raw_fd(),
+                message.as_ptr() as *const c_void,
+                message.len(),
+                0,
+            )
+        } {
             below if below < 0 => Err(LogError::Send(errno())),
             _sent => self.acknowledged(),
         }
@@ -126,7 +141,7 @@ impl LogSocket {
 
     fn ready(&self, millis: c_int) -> bool {
         let mut watched = pollfd {
-            fd: self.fd,
+            fd: self.fd.as_raw_fd(),
             events: POLLIN,
             revents: 0,
         };
@@ -136,7 +151,14 @@ impl LogSocket {
     fn read(&self) -> Result<Logged, LogError> {
         // Мутация живёт ровно здесь: ядру нужен буфер, в который оно пишет.
         let mut buffer = vec![0u8; BUFFER];
-        match unsafe { recv(self.fd, buffer.as_mut_ptr() as *mut c_void, BUFFER, 0) } {
+        match unsafe {
+            recv(
+                self.fd.as_raw_fd(),
+                buffer.as_mut_ptr() as *mut c_void,
+                BUFFER,
+                0,
+            )
+        } {
             below if below < 0 => Err(LogError::from_errno(errno())),
             got => Ok(logged_of(&buffer[..got as usize])),
         }
@@ -185,12 +207,6 @@ fn numbered(last: Option<u32>, copies: Vec<Copy>) -> (Option<u32>, Vec<Taken>) {
                 )
             }
         })
-}
-
-impl Drop for LogSocket {
-    fn drop(&mut self) {
-        unsafe { close(self.fd) };
-    }
 }
 
 #[cfg(test)]
