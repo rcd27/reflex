@@ -65,6 +65,8 @@ pub use tempo::Tempo;
 pub mod dns;
 #[cfg(feature = "quic")]
 pub mod quic;
+#[cfg(feature = "sniff")]
+pub mod sniff;
 #[cfg(feature = "tls")]
 pub mod tls;
 

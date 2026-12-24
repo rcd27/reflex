@@ -27,6 +27,19 @@ pub fn binding(id: TransactionId) -> Vec<u8> {
         .collect()
 }
 
+/// Сообщение ли STUN — по заголовку, без id (§6): два старших бита нулевые, cookie на месте,
+/// объявленное тело помещается в датаграмму. Так узнаёт его сниф sing-box (`common/sniff/stun.go`);
+/// чей это запрос, здесь не спрашивается.
+pub fn carries(datagram: &[u8]) -> bool {
+    match datagram.get(..HEADER) {
+        Some(header) => {
+            let body = u16::from_be_bytes([header[2], header[3]]) as usize;
+            header[0] & 0xC0 == 0 && header[4..8] == MAGIC_COOKIE && datagram.len() >= HEADER + body
+        }
+        None => false,
+    }
+}
+
 /// Что пришло на запрос с этим id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reply {

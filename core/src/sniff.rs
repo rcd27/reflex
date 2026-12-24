@@ -1,0 +1,448 @@
+//! СНИФ РАЗГОВОРА — чем разговор назвался сам: вид провода и имя цели из первых байт клиента.
+//!
+//! Устройство снято с соседей, а не придумано. У sing-box сниф — две оси, `Protocol` и `Domain`
+//! (`adapter/inbound.go`): протокол узнаётся и без имени (STUN), а исходов у сниффа три — узнал,
+//! `ErrNeedMoreData`, не тот протокол (`common/sniff/sniff.go`). Это ровно полурешётка
+//! [`Disclosed`]: `Spoken` · `Awaited` · `Silent`. Имя АДРЕСА (обратная карта DNS —
+//! `LookupReverseMapping` у sing-box, `DNSMapping` у mihomo) берётся, только когда разговор не
+//! назвался сам, — [`named`], как `RuleHost()` у mihomo. Список IP источником имени не служит ни у
+//! кого: это правило над адресом, и живёт оно у потребителя.
+//!
+//! Пассивно: пакет не удерживается, куски копятся рядом и клеятся одним законом
+//! [`crate::splice::by_offset`] — сегменты TCP по `seq`, фреймы `CRYPTO` QUIC по сдвигу.
+
+use crate::detector::{DetectorEvent, Ended};
+use crate::disclosure::{joined_with, Disclosed};
+use crate::mealy::Mealy;
+use crate::splice::by_offset;
+use crate::tls::{self, Ech, RecordNeed};
+use crate::word::{Conversation, Word};
+use crate::{quic, stun};
+
+/// Голова разговора от КЛИЕНТА. Байты владеются: у `Mealy::In` своего лайфтайма нет.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Head {
+    /// Сегмент потока; `seq` — номер его первого байта, по нему куски встают на место.
+    Stream {
+        seq: u32,
+        bytes: Vec<u8>,
+    },
+    Datagram(Vec<u8>),
+}
+
+/// Вид провода — `Protocol` у sing-box. Только то, что ядро узнаёт своими разборщиками.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    Tls,
+    Quic,
+    Stun,
+}
+
+/// Имя из приветствия и признак ECH рядом. При `Ech::Offered` имя МОЖЕТ быть внешним
+/// (`public_name` провайдера), а GREASE снаружи от настоящего ECH не отличить ([`tls::Ech`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub name: Box<str>,
+    pub ech: Ech,
+}
+
+/// Что разговор сказал о себе — две оси, как у sing-box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heard {
+    pub wire: Disclosed<Wire>,
+    pub host: Disclosed<Host>,
+}
+
+impl Word for Heard {
+    type Of = Conversation;
+}
+
+/// Не сказано ничего — ⊥ обеих осей.
+pub fn unheard() -> Heard {
+    Heard {
+        wire: Disclosed::Awaited,
+        host: Disclosed::Awaited,
+    }
+}
+
+/// Голова прошла и не назвала ничего: не тот протокол.
+fn silent() -> Heard {
+    Heard {
+        wire: Disclosed::Silent,
+        host: Disclosed::Silent,
+    }
+}
+
+/// Соединение знаний (§5) — по каждой оси. Двух разных значений одной оси у разговора не бывает
+/// (приветствие одно), правило вырождено: остаётся сказанное первым.
+fn joined(known: Heard, said: Heard) -> Heard {
+    Heard {
+        wire: joined_with(known.wire, said.wire, |mine, _theirs| mine),
+        host: joined_with(known.host, said.host, |mine, _theirs| mine),
+    }
+}
+
+/// Сколько клиентских датаграмм ждать имени у QUIC. Три, как `NAME_PATIENCE` движка
+/// (`reflex_engine::talk`): Chrome кладёт `ClientHello` в два `Initial`.
+const PATIENCE: u32 = 3;
+
+/// Потолок копимого потока: приветствие не длиннее одной TLS-записи (2^14 + 5). Дыра, не закрытая
+/// до потолка, значит, что недостающего куска мы не увидим, — разговор молчит об имени.
+const RECORD_MAX: usize = (1 << 14) + 5;
+
+/// Что копится, пока разговор не назвался. Режимы с разными данными, не `Option`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gathered {
+    Fresh,
+    Stream {
+        first: u32,
+        pieces: Vec<(u64, Vec<u8>)>,
+    },
+    Datagrams {
+        crypto: Vec<(u64, Vec<u8>)>,
+        seen: u32,
+    },
+    /// Сниф сказал всё, что мог: дальше идут данные, а не голова.
+    Settled,
+}
+
+/// Сниф одного разговора. Ведёт его [`crate::flow_table::FlowTable`] по ключу разговора.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sniff {
+    heard: Heard,
+    gathered: Gathered,
+}
+
+impl Sniff {
+    pub fn new() -> Self {
+        Sniff {
+            heard: unheard(),
+            gathered: Gathered::Fresh,
+        }
+    }
+
+    pub fn heard(&self) -> &Heard {
+        &self.heard
+    }
+}
+
+impl Default for Sniff {
+    fn default() -> Self {
+        Sniff::new()
+    }
+}
+
+/// Сниф не объявляет конца, даже сказав всё: таблица, убрав его, создала бы на следующем пакете
+/// свежий, и тот принял бы середину потока за голову. Уходит по простою вместе с разговором.
+impl Ended for Sniff {}
+
+impl Mealy for Sniff {
+    type In = DetectorEvent<Head>;
+    /// Новое знание — только когда оно выросло.
+    type Out = Option<Heard>;
+    type Log = ();
+
+    fn step(self, input: DetectorEvent<Head>) -> (Self, Option<Heard>, ()) {
+        match input {
+            DetectorEvent::Packet { input, .. } => {
+                let (gathered, said) = gather(self.gathered, input);
+                let heard = joined(self.heard.clone(), said);
+                let grew = (heard != self.heard).then(|| heard.clone());
+                (Sniff { heard, gathered }, grew, ())
+            }
+            DetectorEvent::Tick { .. }
+            | DetectorEvent::Opaque { .. }
+            | DetectorEvent::Torn { .. } => (self, None, ()),
+        }
+    }
+}
+
+/// Голова в копилку и что из копилки уже читается.
+fn gather(gathered: Gathered, head: Head) -> (Gathered, Heard) {
+    match (gathered, head) {
+        (Gathered::Settled, _) => (Gathered::Settled, unheard()),
+        (Gathered::Fresh, Head::Stream { seq, bytes }) => stream(seq, vec![(0, bytes)]),
+        (Gathered::Stream { first, pieces }, Head::Stream { seq, bytes }) => {
+            stream(first, placed(pieces, first, seq, bytes))
+        }
+        (Gathered::Fresh, Head::Datagram(datagram)) => datagrams(Vec::new(), 0, &datagram),
+        (Gathered::Datagrams { crypto, seen }, Head::Datagram(datagram)) => {
+            datagrams(crypto, seen, &datagram)
+        }
+        // Поток и датаграмма под одним ключом — ключ спутан у вызывающего; копилку не трогаем.
+        (kept @ Gathered::Stream { .. }, Head::Datagram(_))
+        | (kept @ Gathered::Datagrams { .. }, Head::Stream { .. }) => (kept, unheard()),
+    }
+}
+
+/// Сегмент на своё место от первого виденного. Раньше первого — не кладётся: дыра в начале
+/// обрывает склейку, и это законный исход, а не потеря (см. [`crate::splice`]).
+fn placed(
+    pieces: Vec<(u64, Vec<u8>)>,
+    first: u32,
+    seq: u32,
+    bytes: Vec<u8>,
+) -> Vec<(u64, Vec<u8>)> {
+    let offset = seq.wrapping_sub(first);
+    match offset < u32::MAX / 2 {
+        true => pieces.into_iter().chain([(offset as u64, bytes)]).collect(),
+        false => pieces,
+    }
+}
+
+fn stream(first: u32, pieces: Vec<(u64, Vec<u8>)>) -> (Gathered, Heard) {
+    let glued = by_offset(&pieces);
+    match tls::record_need(&glued) {
+        RecordNeed::Complete => (Gathered::Settled, hello(&glued, client_hello(&glued))),
+        RecordNeed::NotTls => (Gathered::Settled, silent()),
+        RecordNeed::More { .. } => {
+            let stored: usize = pieces.iter().map(|(_, bytes)| bytes.len()).sum();
+            match stored > RECORD_MAX {
+                true => (Gathered::Settled, silent()),
+                false => (Gathered::Stream { first, pieces }, unheard()),
+            }
+        }
+    }
+}
+
+/// Запись прочитана целиком — TLS ли это вообще. Рукопожатие, но не `ClientHello`, о виде
+/// провода не говорит ничего.
+fn client_hello(record: &[u8]) -> Disclosed<Wire> {
+    match tls::is_client_hello(record) {
+        true => Disclosed::Spoken(Wire::Tls),
+        false => Disclosed::Silent,
+    }
+}
+
+/// Имя и ECH из приветствия, вид провода — от зовущего (у QUIC он известен до приветствия).
+fn hello(record: &[u8], wire: Disclosed<Wire>) -> Heard {
+    Heard {
+        wire,
+        host: tls::sni(record)
+            .map(|sni| {
+                Disclosed::Spoken(Host {
+                    name: sni.name.into_boxed_str(),
+                    ech: tls::ech(record),
+                })
+            })
+            .unwrap_or(Disclosed::Silent),
+    }
+}
+
+fn datagrams(crypto: Vec<(u64, Vec<u8>)>, seen: u32, datagram: &[u8]) -> (Gathered, Heard) {
+    let fresh = quic::crypto_of(datagram);
+    match (stun::carries(datagram), fresh.is_empty(), crypto.is_empty()) {
+        (true, _, _) => (
+            Gathered::Settled,
+            Heard {
+                wire: Disclosed::Spoken(Wire::Stun),
+                host: Disclosed::Silent,
+            },
+        ),
+        // Ни STUN, ни `Initial`, и QUIC до сих пор не было — не тот протокол.
+        (false, true, true) => (Gathered::Settled, silent()),
+        (false, _, _) => initials(crypto.into_iter().chain(fresh).collect(), seen + 1),
+    }
+}
+
+/// QUIC узнан по расшифрованному `Initial`; имя ждёт, пока куски `CRYPTO` не сложатся.
+fn initials(crypto: Vec<(u64, Vec<u8>)>, seen: u32) -> (Gathered, Heard) {
+    let quic = Disclosed::Spoken(Wire::Quic);
+    match quic::hello_of(&crypto).filter(|record| tls::sni(record).is_some()) {
+        Some(record) => (Gathered::Settled, hello(&record, quic)),
+        None => match seen >= PATIENCE {
+            true => (
+                Gathered::Settled,
+                Heard {
+                    wire: quic,
+                    host: Disclosed::Silent,
+                },
+            ),
+            false => (
+                Gathered::Datagrams { crypto, seen },
+                Heard {
+                    wire: quic,
+                    host: Disclosed::Awaited,
+                },
+            ),
+        },
+    }
+}
+
+/// Итоговое имя разговора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Name<'a> {
+    /// Разговор назвался сам.
+    Sniffed(&'a Host),
+    /// Сам не назвался; имя знает адрес (обратная карта DNS). На общем адресе CDN оно одно из
+    /// многих — потому отдельным словом, а не как сказанное разговором.
+    Mapped(&'a str),
+    Unknown,
+}
+
+/// `RuleHost()` mihomo: сниф, иначе имя адреса. Тотально: строка «не опознано» законна.
+pub fn named<'a>(heard: &'a Heard, mapped: Option<&'a str>) -> Name<'a> {
+    match (&heard.host, mapped) {
+        (Disclosed::Spoken(host), _) => Name::Sniffed(host),
+        (Disclosed::Silent | Disclosed::Awaited, Some(name)) => Name::Mapped(name),
+        (Disclosed::Silent | Disclosed::Awaited, None) => Name::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn fed(heads: Vec<Head>) -> Heard {
+        let at = Instant::now();
+        heads
+            .into_iter()
+            .fold(Sniff::new(), |sniff, input| {
+                sniff.step(DetectorEvent::Packet { input, at }).0
+            })
+            .heard
+    }
+
+    /// Приветствие, разрезанное на три сегмента и пришедшее вразнобой, называется — как у браузера,
+    /// которому `ClientHello` давно не влезает в один сегмент.
+    #[test]
+    fn a_split_hello_is_named_whatever_the_order() {
+        let hello = tls::build_client_hello("example.org");
+        let (a, rest) = hello.split_at(7);
+        let (b, c) = rest.split_at(20);
+        let heard = fed(vec![
+            Head::Stream {
+                seq: 1000,
+                bytes: a.to_vec(),
+            },
+            Head::Stream {
+                seq: 1027,
+                bytes: c.to_vec(),
+            },
+            Head::Stream {
+                seq: 1007,
+                bytes: b.to_vec(),
+            },
+        ]);
+        assert_eq!(heard.wire, Disclosed::Spoken(Wire::Tls));
+        assert_eq!(
+            heard.host,
+            Disclosed::Spoken(Host {
+                name: "example.org".into(),
+                ech: Ech::Absent
+            })
+        );
+    }
+
+    /// Недочитанное приветствие — «ждать», не «молчит».
+    #[test]
+    fn half_a_hello_is_awaited() {
+        let hello = tls::build_client_hello("example.org");
+        let heard = fed(vec![Head::Stream {
+            seq: 1,
+            bytes: hello[..10].to_vec(),
+        }]);
+        assert_eq!(heard, unheard());
+    }
+
+    /// Обфусцированный провод (MTProto, голые байты) — обе оси молчат, имени не выдумываем.
+    #[test]
+    fn an_obfuscated_stream_is_silent() {
+        let heard = fed(vec![Head::Stream {
+            seq: 1,
+            bytes: vec![0xef, 0x3a, 0x91, 0x02, 0x7c, 0x00],
+        }]);
+        assert_eq!(heard, silent());
+    }
+
+    /// Данные после приветствия знания не меняют: голова одна.
+    #[test]
+    fn data_after_the_hello_changes_nothing() {
+        let hello = tls::build_client_hello("example.org");
+        let after = fed(vec![
+            Head::Stream {
+                seq: 1,
+                bytes: hello.clone(),
+            },
+            Head::Stream {
+                seq: 1 + hello.len() as u32,
+                bytes: vec![0x17, 0x03, 0x03, 0, 1, 0],
+            },
+        ]);
+        assert_eq!(
+            after,
+            fed(vec![Head::Stream {
+                seq: 1,
+                bytes: hello
+            }])
+        );
+    }
+
+    /// Привязка STUN узнаётся видом провода, имени у неё нет — как у sing-box.
+    #[test]
+    fn stun_is_a_wire_without_a_name() {
+        let heard = fed(vec![Head::Datagram(stun::binding([7; 12]))]);
+        assert_eq!(heard.wire, Disclosed::Spoken(Wire::Stun));
+        assert_eq!(heard.host, Disclosed::Silent);
+    }
+
+    /// Признак ECH едет с именем: оно может оказаться внешним.
+    #[test]
+    fn an_offered_ech_rides_with_the_name() {
+        let heard = fed(vec![Head::Stream {
+            seq: 1,
+            bytes: with_ech(&tls::build_client_hello("cloudflare-ech.com")),
+        }]);
+        assert_eq!(
+            heard.host,
+            Disclosed::Spoken(Host {
+                name: "cloudflare-ech.com".into(),
+                ech: Ech::Offered { draft: 0xfe0d }
+            })
+        );
+    }
+
+    /// Сниф главнее карты адреса; карта — только там, где разговор не назвался.
+    #[test]
+    fn the_sniff_overrules_the_address_map() {
+        let spoken = fed(vec![Head::Stream {
+            seq: 1,
+            bytes: tls::build_client_hello("a.example"),
+        }]);
+        assert!(
+            matches!(named(&spoken, Some("b.example")), Name::Sniffed(host) if &*host.name == "a.example")
+        );
+        assert_eq!(
+            named(&silent(), Some("b.example")),
+            Name::Mapped("b.example")
+        );
+        assert_eq!(named(&unheard(), None), Name::Unknown);
+    }
+
+    /// Пустое расширение ECH (`0xfe0d`) в конец блока расширений; четыре длины растут на четыре байта.
+    fn with_ech(hello: &[u8]) -> Vec<u8> {
+        let session = 43;
+        let suites = session + 1 + hello[session] as usize;
+        let compression =
+            suites + 2 + u16::from_be_bytes([hello[suites], hello[suites + 1]]) as usize;
+        let extensions = compression + 1 + hello[compression] as usize;
+        let grown = |at: usize, width: usize| -> Vec<u8> {
+            let old = hello[at..at + width]
+                .iter()
+                .fold(0u32, |acc, b| acc << 8 | *b as u32);
+            (old + 4).to_be_bytes()[4 - width..].to_vec()
+        };
+        [
+            &hello[..3],
+            &grown(3, 2)[..],
+            &hello[5..6],
+            &grown(6, 3)[..],
+            &hello[9..extensions],
+            &grown(extensions, 2)[..],
+            &hello[extensions + 2..],
+            &[0xfe, 0x0d, 0, 0][..],
+        ]
+        .concat()
+    }
+}
