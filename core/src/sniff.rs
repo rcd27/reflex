@@ -18,7 +18,7 @@ use crate::splice::by_offset;
 use crate::tls::{self, Ech, RecordNeed};
 use crate::types::{TcpFlags, TcpSegment};
 use crate::word::{Conversation, Word};
-use crate::{quic, stun};
+use crate::{quic, socks5, stun};
 
 /// Голова разговора от КЛИЕНТА. Байты владеются: у `Mealy::In` своего лайфтайма нет.
 ///
@@ -65,6 +65,9 @@ pub enum Wire {
     Tls,
     Quic,
     Stun,
+    /// Разговор отдан SOCKS5-прокси: имя — адресат `CONNECT` (как `Destination` входящего SOCKS у
+    /// sing-box), а если там адрес — SNI приветствия, идущего следом по тому же потоку.
+    Socks,
 }
 
 /// Имя из приветствия и признак ECH рядом. При `Ech::Offered` имя МОЖЕТ быть внешним
@@ -235,13 +238,149 @@ fn placed(
 
 fn stream(start: u32, pieces: Vec<(u64, Vec<u8>)>) -> (Gathered, Heard) {
     let glued = by_offset(&pieces);
-    match tls::record_need(&glued) {
-        RecordNeed::Complete => (Gathered::Settled, hello(&glued, client_hello(&glued))),
+    match glued.first() {
+        Some(&socks5::VERSION) => socks(start, pieces, &glued),
+        Some(_) | None => tls_stream(start, pieces, &glued),
+    }
+}
+
+fn tls_stream(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
+    match tls::record_need(glued) {
+        RecordNeed::Complete => (Gathered::Settled, hello(glued, client_hello(glued))),
         RecordNeed::NotTls => (Gathered::Settled, silent()),
-        RecordNeed::More { .. } => match stored(&pieces) > RECORD_MAX {
-            true => (Gathered::Settled, silent()),
-            false => (Gathered::Stream { start, pieces }, unheard()),
+        RecordNeed::More { .. } => waiting(start, pieces),
+    }
+}
+
+/// Ждать продолжения либо, за потолком записи, замолчать: недостающего куска мы не увидим.
+fn waiting(start: u32, pieces: Vec<(u64, Vec<u8>)>) -> (Gathered, Heard) {
+    match stored(&pieces) > RECORD_MAX {
+        true => (Gathered::Settled, silent()),
+        false => (Gathered::Stream { start, pieces }, unheard()),
+    }
+}
+
+/// Что клиент SOCKS5 сказал до данных (RFC 1928 §3–4): приветствие с методами, при методе
+/// «имя/пароль» — его подпереговоры (RFC 1929), затем запрос. Сторона клиента — без ответов
+/// сервера: выбранный метод узнаётся по тому, что клиент шлёт следом.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Asked {
+    More,
+    Broken,
+    /// `CONNECT` к адресату; `end` — где кончился запрос и начинаются данные.
+    Connect {
+        domain: Option<String>,
+        end: usize,
+    },
+    /// Не `CONNECT` (`UDP ASSOCIATE`, `BIND`) — данных по потоку не будет.
+    Other,
+}
+
+fn asked(glued: &[u8]) -> Asked {
+    match glued.get(1) {
+        None => Asked::More,
+        Some(&methods) => {
+            let after_greeting = 2 + usize::from(methods);
+            match glued.get(after_greeting) {
+                None => Asked::More,
+                // Подпереговоры «имя/пароль»: версия 1, имя, пароль.
+                Some(&0x01) => match glued.get(after_greeting + 1) {
+                    None => Asked::More,
+                    Some(&user) => {
+                        let password_at = after_greeting + 2 + usize::from(user);
+                        match glued.get(password_at) {
+                            None => Asked::More,
+                            Some(&password) => {
+                                request(glued, password_at + 1 + usize::from(password))
+                            }
+                        }
+                    }
+                },
+                Some(&socks5::VERSION) => request(glued, after_greeting),
+                Some(_) => Asked::Broken,
+            }
+        }
+    }
+}
+
+/// Запрос: версия, команда, резерв, вид адреса, адрес, порт.
+fn request(glued: &[u8], at: usize) -> Asked {
+    let head = glued.get(at..at + 4);
+    let (command, atyp) = match head {
+        None => return Asked::More,
+        Some(head) => (head[1], head[3]),
+    };
+    let address = at + 4;
+    let (domain, end) = match atyp {
+        socks5::ATYP_V4 => (None, address + 4 + 2),
+        socks5::ATYP_V6 => (None, address + 16 + 2),
+        socks5::ATYP_DOMAIN => match glued.get(address) {
+            None => return Asked::More,
+            Some(&length) => {
+                let name = glued
+                    .get(address + 1..address + 1 + usize::from(length))
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .map(str::to_owned);
+                (name, address + 1 + usize::from(length) + 2)
+            }
         },
+        _unknown => return Asked::Broken,
+    };
+    match (glued.len() >= end, command == socks5::CONNECT) {
+        (false, _) => Asked::More,
+        (true, false) => Asked::Other,
+        (true, true) => Asked::Connect { domain, end },
+    }
+}
+
+/// Разговор, отданный SOCKS5-прокси: имя — адресат `CONNECT` либо SNI приветствия следом; ECH —
+/// из приветствия. Знание выдаётся, когда судимо приветствие: имя и признак рядом с ним — одно
+/// слово, и выдать имя раньше значило бы потом спорить с собой о признаке.
+fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
+    let proxied = Disclosed::Spoken(Wire::Socks);
+    match asked(glued) {
+        Asked::More => waiting(start, pieces),
+        Asked::Broken => (Gathered::Settled, silent()),
+        Asked::Other => (
+            Gathered::Settled,
+            Heard {
+                wire: proxied,
+                host: Disclosed::Silent,
+            },
+        ),
+        Asked::Connect { domain, end } => {
+            let inner = &glued[end..];
+            let named = |sni: Option<String>, ech: Ech| {
+                domain
+                    .clone()
+                    .or(sni)
+                    .map(|name| {
+                        Disclosed::Spoken(Host {
+                            name: name.into_boxed_str(),
+                            ech,
+                        })
+                    })
+                    .unwrap_or(Disclosed::Silent)
+            };
+            match tls::record_need(inner) {
+                RecordNeed::Complete => (
+                    Gathered::Settled,
+                    Heard {
+                        wire: proxied,
+                        host: named(tls::sni(inner).map(|sni| sni.name), tls::ech(inner)),
+                    },
+                ),
+                // Данные пошли и это не TLS: приветствия не будет, ECH не предложен.
+                RecordNeed::NotTls => (
+                    Gathered::Settled,
+                    Heard {
+                        wire: proxied,
+                        host: named(None, Ech::Absent),
+                    },
+                ),
+                RecordNeed::More { .. } => waiting(start, pieces),
+            }
+        }
     }
 }
 
@@ -449,6 +588,89 @@ mod tests {
             bytes: hello,
         }]);
         assert_eq!(heard, unheard());
+    }
+
+    /// Поток клиента SOCKS5: приветствие, (подпереговоры), запрос, данные.
+    fn socks_stream(auth: bool, command: u8, target: &[u8], data: &[u8]) -> Vec<u8> {
+        let greeting: Vec<u8> = match auth {
+            false => vec![5, 1, 0],
+            true => vec![5, 2, 0, 2],
+        };
+        let login: Vec<u8> = match auth {
+            false => Vec::new(),
+            true => vec![1, 3, b'b', b'o', b'b', 2, b'p', b'w'],
+        };
+        let request: Vec<u8> = [5, command, 0]
+            .into_iter()
+            .chain(target.iter().copied())
+            .chain([1, 187])
+            .collect();
+        [greeting, login, request, data.to_vec()].concat()
+    }
+
+    fn domain(name: &str) -> Vec<u8> {
+        [socks5::ATYP_DOMAIN, name.len() as u8]
+            .into_iter()
+            .chain(name.bytes())
+            .collect()
+    }
+
+    fn opened(bytes: Vec<u8>) -> Heard {
+        fed(vec![
+            Head::Opened { seq: 0 },
+            Head::Stream { seq: 1, bytes },
+        ])
+    }
+
+    /// `CONNECT` к домену: имя — адресат, ECH — из приветствия следом (Chrome кладёт GREASE).
+    #[test]
+    fn a_socks_connect_names_its_target() {
+        let hello = with_ech(&tls::build_client_hello("rr1.googlevideo.com"));
+        let heard = opened(socks_stream(
+            false,
+            socks5::CONNECT,
+            &domain("youtube.com"),
+            &hello,
+        ));
+        assert_eq!(heard.wire, Disclosed::Spoken(Wire::Socks));
+        assert_eq!(
+            heard.host,
+            Disclosed::Spoken(Host {
+                name: "youtube.com".into(),
+                ech: Ech::Offered { draft: 0xfe0d },
+            })
+        );
+    }
+
+    /// `CONNECT` к адресу: имя — SNI приветствия; подпереговоры «имя/пароль» не мешают.
+    #[test]
+    fn a_socks_connect_to_an_address_is_named_by_the_hello() {
+        let target = [socks5::ATYP_V4, 142, 250, 1, 1];
+        let hello = tls::build_client_hello("www.youtube.com");
+        let heard = opened(socks_stream(true, socks5::CONNECT, &target, &hello));
+        assert_eq!(heard.wire, Disclosed::Spoken(Wire::Socks));
+        assert!(matches!(&heard.host, Disclosed::Spoken(h) if &*h.name == "www.youtube.com"));
+    }
+
+    /// Запрос пришёл, приветствия ещё нет — ждать, а не молчать.
+    #[test]
+    fn a_socks_request_without_data_is_awaited() {
+        let heard = opened(socks_stream(
+            false,
+            socks5::CONNECT,
+            &domain("a.example"),
+            &[],
+        ));
+        assert_eq!(heard, unheard());
+    }
+
+    /// `UDP ASSOCIATE` — прокси, но данных по потоку не будет: имени нет.
+    #[test]
+    fn a_socks_udp_associate_is_a_proxy_without_a_name() {
+        let target = [socks5::ATYP_V4, 0, 0, 0, 0];
+        let heard = opened(socks_stream(false, socks5::UDP_ASSOCIATE, &target, &[]));
+        assert_eq!(heard.wire, Disclosed::Spoken(Wire::Socks));
+        assert_eq!(heard.host, Disclosed::Silent);
     }
 
     /// Привязка STUN узнаётся видом провода, имени у неё нет — как у sing-box.

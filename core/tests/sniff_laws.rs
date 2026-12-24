@@ -173,6 +173,24 @@ fn split_hello() -> Vec<Head> {
         .collect()
 }
 
+/// Разговор, отданный SOCKS5-прокси, нарезанный по 7 байт: приветствие, запрос с доменом и
+/// приветствие TLS легли поперёк сегментов.
+fn socks_split() -> Vec<Head> {
+    let hello = tls::build_client_hello("rr1.googlevideo.com");
+    let stream: Vec<u8> = [5u8, 1, 0, 5, 1, 0, 3, 11]
+        .into_iter()
+        .chain(*b"youtube.com")
+        .chain([1, 187])
+        .chain(hello)
+        .collect();
+    std::iter::once(Head::Opened { seq: 699 })
+        .chain(stream.chunks(7).enumerate().map(|(n, chunk)| Head::Stream {
+            seq: 700 + (n * 7) as u32,
+            bytes: chunk.to_vec(),
+        }))
+        .collect()
+}
+
 fn wires() -> Vec<(&'static str, Vec<Head>)> {
     vec![
         ("chrome_hello", chrome()),
@@ -180,6 +198,7 @@ fn wires() -> Vec<(&'static str, Vec<Head>)> {
         ("split_hello", split_hello()),
         ("quic_with_its_tail", quic_with_its_tail()),
         ("initials_apart", initials_apart()),
+        ("socks_split", socks_split()),
     ]
 }
 
@@ -192,6 +211,7 @@ fn every_wire_is_named() {
         ("split_hello", "example.org"),
         ("quic_with_its_tail", "target.lab"),
         ("initials_apart", "www.google.com"),
+        ("socks_split", "youtube.com"),
     ];
     wires()
         .into_iter()
