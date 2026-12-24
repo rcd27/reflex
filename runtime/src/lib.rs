@@ -25,5 +25,5 @@ pub mod timed;
 
 pub use clock::SystemClock;
 pub use pid::{PidError, PidGuard};
-pub use signal::shutdown_signal;
+pub use signal::{shutdown_signal, Shutdown};
 pub use subject::Subject;
