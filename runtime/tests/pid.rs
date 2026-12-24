@@ -1,4 +1,4 @@
-use reflex_runtime::pid::{PidError, PidGuard};
+use reflex_runtime::pid::{Owner, PidError, PidGuard};
 use std::path::PathBuf;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,7 +22,11 @@ fn acquire_clean_start() {
     assert_eq!(contents.trim(), std::process::id().to_string());
 
     drop(guard);
-    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "",
+        "уходя, guard обнуляет файл, а не удаляет"
+    );
 }
 
 #[test]
@@ -36,7 +40,11 @@ fn acquire_stale_pid() {
     assert_eq!(contents.trim(), std::process::id().to_string());
 
     drop(guard);
-    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "",
+        "уходя, guard обнуляет файл, а не удаляет"
+    );
 }
 
 #[test]
@@ -59,7 +67,7 @@ fn live_owner_none_when_only_stale_file() {
     std::fs::write(&path, std::process::id().to_string()).unwrap();
 
     // Файл есть, но замок никто не держит → демон не запущен.
-    assert_eq!(PidGuard::live_owner(&path), None);
+    assert!(matches!(PidGuard::live_owner(&path), Owner::Absent));
 
     let _ = std::fs::remove_file(&path);
 }
@@ -69,7 +77,10 @@ fn live_owner_reports_pid_while_guard_held() {
     let path = temp_pid_path();
     let _held = PidGuard::acquire(path.clone()).unwrap();
 
-    assert_eq!(PidGuard::live_owner(&path), Some(std::process::id()));
+    assert!(matches!(
+        PidGuard::live_owner(&path),
+        Owner::Live(Some(pid)) if pid == std::process::id()
+    ));
 }
 
 #[test]
@@ -77,7 +88,44 @@ fn live_owner_none_when_no_file() {
     let path = temp_pid_path();
     let _ = std::fs::remove_file(&path);
 
-    assert_eq!(PidGuard::live_owner(&path), None);
+    assert!(matches!(PidGuard::live_owner(&path), Owner::Absent));
+}
+
+/// Регрессия гонки: путь открыт до ухода владельца, замок взят через старый дескриптор уже после.
+/// Удали guard файл при уходе — новый `acquire` создал бы по пути другой inode и тоже стал бы
+/// «единственным».
+#[test]
+fn a_late_opener_and_a_new_acquirer_never_both_own() {
+    use std::os::unix::io::AsRawFd;
+    let path = temp_pid_path();
+    let first = PidGuard::acquire(path.clone()).unwrap();
+    let late = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    drop(first);
+    // SAFETY: flock на открытом дескрипторе, живущем до конца теста.
+    let locked = unsafe { libc::flock(late.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(locked, 0, "опоздавший не взял освободившийся замок");
+    assert!(
+        matches!(PidGuard::acquire(path.clone()), Err(PidError::AlreadyRunning(_))),
+        "два держателя одного пути"
+    );
+}
+
+#[test]
+fn an_unreadable_lock_is_unknown_not_absent() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = std::fs::metadata("/proc/self").map_or(false, |m| m.uid() == 0);
+    if root {
+        return; // root открывает файл и без прав — проверять нечего.
+    }
+    let path = temp_pid_path();
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(matches!(PidGuard::live_owner(&path), Owner::Unknown(_)));
+    let _ = std::fs::remove_file(&path);
 }
 
 // Регрессия контейнерного бага: после рестарта контейнера PID-namespace
@@ -94,7 +142,11 @@ fn acquire_stale_pidfile_with_own_pid_but_no_holder() {
     let guard = PidGuard::acquire(path.clone()).expect("stale pidfile must not block startup");
 
     drop(guard);
-    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "",
+        "уходя, guard обнуляет файл, а не удаляет"
+    );
 }
 
 #[test]
@@ -109,7 +161,11 @@ fn acquire_creates_parent_dirs() {
     assert!(path.exists());
 
     drop(guard);
-    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "",
+        "уходя, guard обнуляет файл, а не удаляет"
+    );
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -124,7 +180,11 @@ fn acquire_corrupted_pid_file() {
     assert_eq!(contents.trim(), std::process::id().to_string());
 
     drop(guard);
-    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "",
+        "уходя, guard обнуляет файл, а не удаляет"
+    );
 }
 
 /// НОМЕР, КОТОРЫЙ НЕ ПРОЧЁЛСЯ, НЕ ВЫДАЁТСЯ ЗА НУЛЕВОЙ.
