@@ -21,19 +21,35 @@
 
 /// Склеить куски по сдвигам, оборвав на первой дыре.
 ///
-/// Сдвиг — адрес первого байта куска в потоке, от нуля. Куски могут прийти в любом порядке и
-/// повторяться: порядок задаёт СДВИГ, а не приход, и повтор кладётся туда же, откуда пришёл
-/// первый (то же место — те же байты).
+/// Сдвиг — адрес первого байта куска в потоке, от нуля. Куски могут прийти в любом порядке,
+/// повторяться и ЛЕЧЬ ВНАХЛЁСТ: повторяя потерянное, отправитель вправе нарезать те же байты
+/// заново (QUIC-клиент переповторяет `Initial` с другими границами фреймов `CRYPTO`). Кусок
+/// внахлёст отдаёт только хвост, которого ещё нет, — правило сниффа sing-box
+/// (`common/sniff/quic.go`). Склейка, бравшая лишь куски встык, на таком повторе рвалась при
+/// покрытии без единой дыры.
 pub fn by_offset(pieces: &[(u64, Vec<u8>)]) -> Vec<u8> {
-    let ordered: std::collections::BTreeMap<u64, &Vec<u8>> =
-        pieces.iter().map(|(at, data)| (*at, data)).collect();
-    ordered.into_iter().fold(Vec::new(), |acc, (offset, data)| {
-        match offset as usize == acc.len() {
-            true => acc.into_iter().chain(data.iter().copied()).collect(),
-            // Кусок не встык — дальше склеивать нельзя.
-            false => acc,
-        }
-    })
+    let ordered: std::collections::BTreeMap<(u64, usize), &Vec<u8>> = pieces
+        .iter()
+        .enumerate()
+        .map(|(arrival, (at, data))| ((*at, arrival), data))
+        .collect();
+    ordered
+        .into_iter()
+        .fold(Vec::new(), |acc, ((offset, _arrival), data)| {
+            let at = offset as usize;
+            match (at <= acc.len(), at + data.len() > acc.len()) {
+                (true, true) => {
+                    let fresh = acc.len() - at;
+                    acc.into_iter()
+                        .chain(data[fresh..].iter().copied())
+                        .collect()
+                }
+                // Целиком уже лежит — повтор.
+                (true, false) => acc,
+                // Кусок не встык — дальше склеивать нельзя.
+                (false, _) => acc,
+            }
+        })
 }
 
 #[cfg(test)]
@@ -64,6 +80,19 @@ mod tests {
             (4u64, b"tail".to_vec()),
         ];
         assert_eq!(by_offset(&twice), b"headtail".to_vec());
+    }
+
+    /// Повтор, нарезанный заново, ложится внахлёст и отдаёт только новый хвост — так клиент QUIC
+    /// переповторяет `Initial` (запись `quic_drop` корпуса: четыре повтора, четыре нарезки).
+    #[test]
+    fn a_rechopped_repeat_gives_only_its_new_tail() {
+        let rechopped = vec![
+            (0u64, b"abcd".to_vec()),
+            (2u64, b"cdef".to_vec()),
+            (6u64, b"gh".to_vec()),
+            (4u64, b"ef".to_vec()),
+        ];
+        assert_eq!(by_offset(&rechopped), b"abcdefgh".to_vec());
     }
 
     /// Пустой вход — пустой выход, без паники: куски приходят с провода, и «ещё ничего» есть
