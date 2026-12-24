@@ -58,8 +58,9 @@ impl Head {
     }
 }
 
-/// Вид провода — `Protocol` у sing-box. Только то, что ядро узнаёт своими разборщиками.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Вид провода — `Protocol` у sing-box. Только то, что ядро узнаёт своими разборщиками. Порядок —
+/// ради ключа строки у потребителя (таблица «имя × провенанс × путь» невода).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Wire {
     Tls,
     Quic,
