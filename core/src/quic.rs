@@ -273,11 +273,31 @@ fn assemble(pieces: Vec<(u64, Vec<u8>)>) -> Vec<u8> {
 /// склеенным потоком: `ClientHello` не обязан помещаться в пакет (Chrome разбивает на два
 /// `Initial`), склеивать надо по всему потоку — иначе половина имени теряется.
 pub fn crypto_of(datagram: &[u8]) -> Vec<(u64, Vec<u8>)> {
-    match parse_header(datagram).and_then(|header| {
-        initial_keys(header.dcid).and_then(|keys| open(datagram, &header, &keys))
-    }) {
+    coalesced(datagram)
+        .into_iter()
+        .flat_map(|packet| {
+            match parse_header(packet).and_then(|header| {
+                initial_keys(header.dcid).and_then(|keys| open(packet, &header, &keys))
+            }) {
+                None => Vec::new(),
+                Some(opened) => pieces(&opened, 0, Vec::new()),
+            }
+        })
+        .collect()
+}
+
+/// `Initial`-пакеты датаграммы по объявленным границам (RFC 9000 §12.2): отправитель вправе
+/// уложить несколько пакетов в одну датаграмму, и браузер так делает — запись `quic_drop`
+/// корпуса несёт по два `Initial` в датаграмме, и второй держит хвост `ClientHello`. Обход снят с
+/// mihomo (`component/sniffer/quic_sniffer.go`, `readQUICData`). Обход кончается на первом
+/// не-`Initial` либо на заполнителе: после них `ClientHello` клиента не лежит.
+fn coalesced(datagram: &[u8]) -> Vec<&[u8]> {
+    match parse_header(datagram).map(|header| header.pn_offset + header.length) {
+        Some(end) if end < datagram.len() => std::iter::once(&datagram[..end])
+            .chain(coalesced(&datagram[end..]))
+            .collect(),
+        Some(_) => vec![datagram],
         None => Vec::new(),
-        Some(opened) => pieces(&opened, 0, Vec::new()),
     }
 }
 
@@ -286,20 +306,32 @@ pub fn sni_of(pieces: &[(u64, Vec<u8>)]) -> Option<String> {
     extract_from_handshake(&assemble(pieces.to_vec()))
 }
 
-/// Достать имя из голого рукопожатия. В TLS поверх TCP `ClientHello` завёрнут в ЗАПИСЬ, в QUIC
+/// Склеенное рукопожатие как TLS-запись — то, что ест разбор `reflex_core::tls`. Открыто, потому что
+/// имя не единственное, что читается из приветствия: признак ECH лежит там же, и второй вход в
+/// склейку был бы второй правдой о ней.
+pub fn hello_of(pieces: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
+    recorded(&assemble(pieces.to_vec()))
+}
+
+/// Достать имя из голого рукопожатия.
+fn extract_from_handshake(handshake: &[u8]) -> Option<String> {
+    recorded(handshake).and_then(|record| crate::tls::extract_sni(&record))
+}
+
+/// Голое рукопожатие в заголовке записи. В TLS поверх TCP `ClientHello` завёрнут в ЗАПИСЬ, в QUIC
 /// записи нет — рукопожатие лежит голым, а готовый разбор (`reflex_core::tls`) ждёт запись.
 /// Оборачиваем в заголовок записи, а не пишем второй разбор: своя реализация была бы ВТОРОЙ правдой
 /// о том, что такое `ClientHello`.
-fn extract_from_handshake(handshake: &[u8]) -> Option<String> {
+fn recorded(handshake: &[u8]) -> Option<Vec<u8>> {
     let length = u16::try_from(handshake.len()).ok()?;
-    let record: Vec<u8> = [0x16, 0x03, 0x01]
-        .iter()
-        .copied()
-        .chain(length.to_be_bytes())
-        .chain(handshake.iter().copied())
-        .collect();
-
-    crate::tls::extract_sni(&record)
+    Some(
+        [0x16, 0x03, 0x01]
+            .iter()
+            .copied()
+            .chain(length.to_be_bytes())
+            .chain(handshake.iter().copied())
+            .collect(),
+    )
 }
 
 #[cfg(test)]
