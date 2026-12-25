@@ -10,6 +10,7 @@
 
 pub mod link;
 pub mod revert;
+pub mod scope;
 pub mod step;
 
 pub use step::{Step, StepOutcome};
