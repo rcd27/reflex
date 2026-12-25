@@ -40,17 +40,17 @@ fn watch(mut socket: LogSocket) {
 fn print(taken: &Taken) {
     match taken {
         Taken::Lost { missed } => println!("ПОТЕРЯНО копий: {missed}"),
-        Taken::Copy(copy) => println!(
+        Taken::Copy(framed) => println!(
             "#{:?} {:?} in {:?} out {:?} uid {:?} gid {:?} ct {:?} байт {} голова {:02x?}",
-            copy.seq,
-            copy.hook,
-            copy.indev,
-            copy.outdev,
-            copy.uid,
-            copy.gid,
-            copy.ct.as_ref().map(|view| view.id),
-            copy.payload.len(),
-            &copy.payload[..copy.payload.len().min(24)],
+            framed.copy().seq,
+            framed.copy().hook,
+            framed.copy().indev,
+            framed.copy().outdev,
+            framed.copy().uid,
+            framed.copy().gid,
+            framed.copy().ct.as_ref().map(|view| view.id),
+            framed.copy().payload.len(),
+            &framed.copy().payload[..framed.copy().payload.len().min(24)],
         ),
     }
 }

@@ -8,7 +8,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use libc::{c_int, c_void, poll, pollfd, recv, send, socket, AF_NETLINK, POLLIN, SOCK_RAW};
 
 use super::wire::{
-    bind_request, flags_request, logged_of, missed, mode_request, Attach, Copy, Logged,
+    bind_request, flags_request, logged_of, missed, mode_request, Attach, Framed, Logged,
 };
 use crate::netlink::errno;
 
@@ -43,7 +43,7 @@ impl LogError {
 /// Что принято из группы: копия либо объявленная номерами потеря перед следующей.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Taken {
-    Copy(Copy),
+    Copy(Framed),
     /// Номера копий перескочили: столько копий ядро сняло и до нас не донесло.
     Lost {
         missed: u32,
@@ -63,7 +63,7 @@ pub struct LogSocket {
     fd: OwnedFd,
     attach: Attach,
     last: Option<u32>,
-    early: Vec<Copy>,
+    early: Vec<Framed>,
 }
 
 impl LogSocket {
@@ -132,7 +132,7 @@ impl LogSocket {
         }
     }
 
-    fn keeping(self, copies: Vec<Copy>) -> LogSocket {
+    fn keeping(self, copies: Vec<Framed>) -> LogSocket {
         LogSocket {
             early: self.early.iter().cloned().chain(copies).collect(),
             ..self
@@ -175,7 +175,7 @@ impl LogSocket {
                 Logged::Failed(code) => Err(LogError::Kernel(code)),
             },
         }?;
-        let copies: Vec<Copy> = std::mem::take(&mut self.early)
+        let copies: Vec<Framed> = std::mem::take(&mut self.early)
             .into_iter()
             .chain(fresh)
             .collect();
@@ -187,24 +187,26 @@ impl LogSocket {
 
 /// Копии с объявленными потерями между ними — чисто, по номерам. Копия без номера (группа без
 /// `SEQ`) потерь не объявляет и номер не сдвигает.
-fn numbered(last: Option<u32>, copies: Vec<Copy>) -> (Option<u32>, Vec<Taken>) {
+fn numbered(last: Option<u32>, copies: Vec<Framed>) -> (Option<u32>, Vec<Taken>) {
     copies
         .into_iter()
-        .fold((last, Vec::new()), |(last, taken), copy| match copy.seq {
-            None => (last, taken.into_iter().chain([Taken::Copy(copy)]).collect()),
-            Some(seq) => {
-                let lost = match missed(last, seq) {
-                    0 => None,
-                    missed => Some(Taken::Lost { missed }),
-                };
-                (
-                    Some(seq),
-                    taken
-                        .into_iter()
-                        .chain(lost)
-                        .chain([Taken::Copy(copy)])
-                        .collect(),
-                )
+        .fold((last, Vec::new()), |(last, taken), copy| {
+            match copy.copy().seq {
+                None => (last, taken.into_iter().chain([Taken::Copy(copy)]).collect()),
+                Some(seq) => {
+                    let lost = match missed(last, seq) {
+                        0 => None,
+                        missed => Some(Taken::Lost { missed }),
+                    };
+                    (
+                        Some(seq),
+                        taken
+                            .into_iter()
+                            .chain(lost)
+                            .chain([Taken::Copy(copy)])
+                            .collect(),
+                    )
+                }
             }
         })
 }
@@ -213,18 +215,8 @@ fn numbered(last: Option<u32>, copies: Vec<Copy>) -> (Option<u32>, Vec<Taken>) {
 mod tests {
     use super::*;
 
-    fn numbered_copy(seq: Option<u32>) -> Copy {
-        Copy {
-            seq,
-            hook: None,
-            indev: None,
-            outdev: None,
-            uid: None,
-            gid: None,
-            mark: None,
-            payload: Vec::new(),
-            ct: None,
-        }
+    fn numbered_copy(seq: Option<u32>) -> Framed {
+        Framed::of(&crate::nflog::wire::numbered_frame(seq)).expect("кадр копии")
     }
 
     /// Потеря объявляется ПЕРЕД копией, на которой обнаружена, — между теми двумя, где её не было.
@@ -246,7 +238,7 @@ mod tests {
     }
 
     /// Номера с дырами разной ширины и переходом через круг.
-    fn sequence() -> Vec<Copy> {
+    fn sequence() -> Vec<Framed> {
         [
             u32::MAX - 5,
             u32::MAX - 4,

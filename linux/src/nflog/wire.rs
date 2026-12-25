@@ -81,11 +81,44 @@ pub struct Copy {
     pub ct: Option<CtView>,
 }
 
+/// Копия вместе с сообщением ядра, из которого разобрана: `nfgenmsg` и атрибуты — ровно кадр
+/// `LINKTYPE_NFLOG`. Собирается только разбором, оттого копия из кадра есть та же копия ПО
+/// ПОСТРОЕНИЮ: писатель записи кладёт в файл то, что ядро сказало, а не пересказ разобранного
+/// (вид conntrack, например, берёт из `NFULA_CT` не всё).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Framed {
+    copy: Copy,
+    frame: Vec<u8>,
+}
+
+impl Framed {
+    /// Кадр — в копию с кадром. Короче `nfgenmsg` — не копия.
+    pub fn of(frame: &[u8]) -> Option<Framed> {
+        frame.get(NFGEN..).map(|attributes| Framed {
+            copy: copy_of(attributes),
+            frame: frame.to_vec(),
+        })
+    }
+
+    pub fn copy(&self) -> &Copy {
+        &self.copy
+    }
+
+    /// Сообщение ядра как оно пришло — для записи.
+    pub fn frame(&self) -> &[u8] {
+        &self.frame
+    }
+
+    pub fn into_copy(self) -> Copy {
+        self.copy
+    }
+}
+
 /// Что пришло из группы. Исходы ядра (`Done`/`Failed`) отдельно от копий — по образцу очереди.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Logged {
-    Copies(Vec<Copy>),
-    Done(Vec<Copy>),
+    Copies(Vec<Framed>),
+    Done(Vec<Framed>),
     Failed(i32),
 }
 
@@ -153,7 +186,7 @@ pub fn flags_request(group: u16, seq: u32, attach: Attach) -> Vec<u8> {
 pub fn logged_of(buffer: &[u8]) -> Logged {
     let packet = (NFNL_SUBSYS_ULOG << 8) | NFULNL_MSG_PACKET;
     match portion_of(buffer, |kind, body| match kind == packet {
-        true => body.get(NFGEN..).map(copy_of),
+        true => Framed::of(body),
         false => None,
     }) {
         Portion::More(copies) => Logged::Copies(copies),
@@ -166,7 +199,7 @@ pub fn logged_of(buffer: &[u8]) -> Logged {
 /// заголовка netlink — `nfgenmsg` и те же атрибуты. Разбор тот же, что у сокета: второй читатель
 /// одних байтов разошёлся бы с первым молча. Короче `nfgenmsg` — не копия.
 pub fn recorded(frame: &[u8]) -> Option<Copy> {
-    frame.get(NFGEN..).map(copy_of)
+    Framed::of(frame).map(Framed::into_copy)
 }
 
 /// Атрибуты одной копии. Свёртка: незнакомые атрибуты пропускаются — ядро новее нас вправе
@@ -250,6 +283,18 @@ pub(crate) fn packet_hdr(hook: u8) -> Vec<u8> {
         .collect()
 }
 
+/// Кадр копии с номером `seq` (или без номера) — для тестов приёма.
+#[cfg(test)]
+pub(crate) fn numbered_frame(seq: Option<u32>) -> Vec<u8> {
+    [2, 0, 0, 7]
+        .into_iter()
+        .chain(
+            seq.into_iter()
+                .flat_map(|seq| tlv(NFULA_SEQ, &seq.to_be_bytes())),
+        )
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,6 +321,14 @@ mod tests {
             .collect()
     }
 
+    /// Копии буфера без кадров.
+    fn copies_of(logged: Logged) -> Vec<Copy> {
+        match logged {
+            Logged::Copies(framed) => framed.into_iter().map(Framed::into_copy).collect(),
+            other => panic!("ждали копии, пришло {other:?}"),
+        }
+    }
+
     /// Местный пакет на крюке `output`: владелец сокета, выходной интерфейс, номер, голова.
     #[test]
     fn a_local_copy_carries_its_owner_and_way_out() {
@@ -287,12 +340,8 @@ mod tests {
             (NFULA_SEQ, 41u32.to_be_bytes().to_vec()),
             (NFULA_PAYLOAD, vec![0x45, 0, 0, 40]),
         ]);
-        let copies = match logged_of(&buffer) {
-            Logged::Copies(copies) => copies,
-            other => panic!("ждали копию, пришло {other:?}"),
-        };
         assert_eq!(
-            copies,
+            copies_of(logged_of(&buffer)),
             vec![Copy {
                 seq: Some(41),
                 hook: Some(Hook::Output),
@@ -316,14 +365,10 @@ mod tests {
             (NFULA_IFINDEX_INDEV, 9u32.to_be_bytes().to_vec()),
             (NFULA_IFINDEX_OUTDEV, 2u32.to_be_bytes().to_vec()),
         ]);
-        match logged_of(&buffer) {
-            Logged::Copies(copies) => {
-                assert_eq!(copies.len(), 1);
-                assert_eq!(copies[0].hook, Some(Hook::Forward));
-                assert_eq!((copies[0].indev, copies[0].uid), (Some(9), None));
-            }
-            other => panic!("ждали копию, пришло {other:?}"),
-        }
+        let copies = copies_of(logged_of(&buffer));
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].hook, Some(Hook::Forward));
+        assert_eq!((copies[0].indev, copies[0].uid), (Some(9), None));
     }
 
     /// Несколько копий в одном буфере — обычное дело; незнакомый атрибут не рвёт разбор.
@@ -332,13 +377,13 @@ mod tests {
         let one = kernel_copy(&[(NFULA_SEQ, 1u32.to_be_bytes().to_vec()), (99, vec![1, 2])]);
         let two = kernel_copy(&[(NFULA_SEQ, 2u32.to_be_bytes().to_vec())]);
         let buffer: Vec<u8> = one.into_iter().chain(two).collect();
-        match logged_of(&buffer) {
-            Logged::Copies(copies) => assert_eq!(
-                copies.iter().map(|c| c.seq).collect::<Vec<_>>(),
-                vec![Some(1), Some(2)]
-            ),
-            other => panic!("ждали две копии, пришло {other:?}"),
-        }
+        assert_eq!(
+            copies_of(logged_of(&buffer))
+                .iter()
+                .map(|c| c.seq)
+                .collect::<Vec<_>>(),
+            vec![Some(1), Some(2)]
+        );
     }
 
     /// ЗАКОН: разбор не зависит от границ буфера — разбор склейки двух буферов есть склейка
@@ -354,13 +399,13 @@ mod tests {
             })
             .collect();
         let copies = |buffer: &[u8]| match logged_of(buffer) {
-            Logged::Copies(copies) | Logged::Done(copies) => copies,
+            Logged::Copies(framed) | Logged::Done(framed) => framed,
             Logged::Failed(code) => panic!("отказ {code}"),
         };
         let whole = copies(&messages.concat());
         (0..=messages.len()).for_each(|cut| {
             let (head, tail) = messages.split_at(cut);
-            let parts: Vec<Copy> = copies(&head.concat())
+            let parts: Vec<Framed> = copies(&head.concat())
                 .into_iter()
                 .chain(copies(&tail.concat()))
                 .collect();
@@ -378,16 +423,34 @@ mod tests {
             (NFULA_UID, 1000u32.to_be_bytes().to_vec()),
             (NFULA_PAYLOAD, vec![0x45, 0, 0, 21, 7]),
         ]);
-        let from_socket = match logged_of(&message) {
-            Logged::Copies(copies) => copies,
-            other => panic!("ждали копию, пришло {other:?}"),
-        };
+        let from_socket = copies_of(logged_of(&message));
         assert_eq!(
             recorded(&message[NLMSG_HDR..])
                 .into_iter()
                 .collect::<Vec<_>>(),
             from_socket
         );
+    }
+
+    /// ЗАКОН: кадр, отданный для записи, — сообщение ядра байт в байт, без заголовка netlink. Обратно
+    /// он читается той же копией — запись невода и `tcpdump -i nflog:N` суть одно. Обезоружено:
+    /// кадр без `nfgenmsg` или собранный заново из разобранного краснеет здесь.
+    #[test]
+    fn the_frame_is_what_the_kernel_said() {
+        let message = kernel_copy(&[
+            (NFULA_PACKET_HDR, packet_hdr(3)),
+            (NFULA_UID, 1000u32.to_be_bytes().to_vec()),
+            (NFULA_CT, tlv(12, &77u32.to_be_bytes())),
+            (99, vec![1, 2, 3]),
+            (NFULA_PAYLOAD, vec![0x45, 0, 0, 21, 7]),
+        ]);
+        let framed = match logged_of(&message) {
+            Logged::Copies(framed) => framed,
+            other => panic!("ждали копию, пришло {other:?}"),
+        };
+        assert_eq!(framed.len(), 1);
+        assert_eq!(framed[0].frame(), &message[NLMSG_HDR..]);
+        assert_eq!(recorded(framed[0].frame()).as_ref(), Some(framed[0].copy()));
     }
 
     /// Запись conntrack разбирается тем же чеканщиком, что у очереди и дампа.
@@ -397,7 +460,9 @@ mod tests {
         let ct = tlv(12, &77u32.to_be_bytes());
         let buffer = kernel_copy(&[(NFULA_CT, ct)]);
         match logged_of(&buffer) {
-            Logged::Copies(copies) => assert_eq!(copies[0].ct.as_ref().map(|v| v.id), Some(77)),
+            Logged::Copies(copies) => {
+                assert_eq!(copies[0].copy().ct.as_ref().map(|v| v.id), Some(77))
+            }
             other => panic!("ждали копию, пришло {other:?}"),
         }
     }

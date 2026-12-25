@@ -151,6 +151,31 @@ const LINUX_SLL2: u32 = 276;
 const RAW: u32 = 101;
 /// `LINKTYPE_NFLOG` — копии журнала ядра (`tcpdump -i nflog:N`).
 const NFLOG: u32 = 239;
+
+impl Link {
+    /// Номер рода в заголовке файла. Один перевод в обе стороны: писатель объявляет его, читатель
+    /// ищет род по нему в [`LINKS`].
+    fn number(self) -> u32 {
+        match self {
+            Link::Ethernet => ETHERNET,
+            Link::Sll => LINUX_SLL,
+            Link::Sll2 => LINUX_SLL2,
+            Link::Raw => RAW,
+            Link::Nflog => NFLOG,
+        }
+    }
+}
+
+/// Роды, которые читатель узнаёт. Что всякий записанный род в нём есть, держит закон
+/// `every_written_link_reads_back_as_itself`.
+const LINKS: [Link; 5] = [
+    Link::Ethernet,
+    Link::Sll,
+    Link::Sll2,
+    Link::Raw,
+    Link::Nflog,
+];
+
 /// `NFULA_PAYLOAD` — атрибут с самим пакетом (`nfnetlink_log.h`).
 const NFULA_PAYLOAD: u16 = 9;
 
@@ -272,16 +297,16 @@ fn header(data: &[u8]) -> Result<(bool, Link), Broken> {
 
     match data.len() >= GLOBAL_HEADER {
         false => Err(Broken::TooShort),
-        true => match word(&data[20..24], swapped) {
-            ETHERNET => Ok((swapped, Link::Ethernet)),
-            LINUX_SLL => Ok((swapped, Link::Sll)),
-            LINUX_SLL2 => Ok((swapped, Link::Sll2)),
-            RAW => Ok((swapped, Link::Raw)),
-            // Атрибуты NFLOG — в порядке байтов писавшей машины, а не файла: чужой порядок не
-            // читается, а не читается молча-неверно.
-            NFLOG if !swapped => Ok((swapped, Link::Nflog)),
-            link_type => Err(Broken::UnsupportedLink { link_type }),
-        },
+        true => {
+            let link_type = word(&data[20..24], swapped);
+            match LINKS.into_iter().find(|link| link.number() == link_type) {
+                // Атрибуты NFLOG — в порядке байтов писавшей машины, а не файла: чужой порядок не
+                // читается, а не читается молча-неверно.
+                Some(Link::Nflog) if swapped => Err(Broken::UnsupportedLink { link_type }),
+                Some(link) => Ok((swapped, link)),
+                None => Err(Broken::UnsupportedLink { link_type }),
+            }
+        }
     }
 }
 
@@ -382,14 +407,24 @@ fn word(bytes: &[u8], swapped: bool) -> u32 {
 /// прочитанный другой, расходится молча, а здесь их сверяет один тест. Чистые функции без IO —
 /// куда класть байты, решает носитель.
 pub fn opening() -> Vec<u8> {
+    opening_of(Link::Raw)
+}
+
+/// ЗАГОЛОВОК ЗАПИСИ С КАНАЛЬНЫМ СЛОЕМ `link` — для того, кто пишет кадры не голым IP: копии журнала
+/// ядра (`LINKTYPE_NFLOG`) пишутся как ядро их отдало.
+///
+/// Поля — в порядке байтов ЭТОЙ машины, как у `tcpdump`: magic объявляет порядок, и читатель
+/// другой архитектуры его узнаёт. Атрибуты NFLOG ядро кладёт в том же порядке, и файл, где magic
+/// объявлял бы чужой, врал бы о своих кадрах.
+pub fn opening_of(link: Link) -> Vec<u8> {
     0xa1b2_c3d4u32
-        .to_le_bytes()
+        .to_ne_bytes()
         .into_iter()
-        .chain(2u16.to_le_bytes())
-        .chain(4u16.to_le_bytes())
+        .chain(2u16.to_ne_bytes())
+        .chain(4u16.to_ne_bytes())
         .chain([0; 8])
-        .chain(SNAPLEN.to_le_bytes())
-        .chain(RAW.to_le_bytes())
+        .chain(SNAPLEN.to_ne_bytes())
+        .chain(link.number().to_ne_bytes())
         .collect()
 }
 
@@ -404,11 +439,11 @@ pub fn entry(wall: SystemTime, kept: &[u8], original: usize) -> Vec<u8> {
     let captured = u32::try_from(kept.len()).unwrap_or(u32::MAX);
     let on_wire = u32::try_from(original.max(kept.len())).unwrap_or(u32::MAX);
     seconds
-        .to_le_bytes()
+        .to_ne_bytes()
         .into_iter()
-        .chain(since.subsec_micros().to_le_bytes())
-        .chain(captured.to_le_bytes())
-        .chain(on_wire.to_le_bytes())
+        .chain(since.subsec_micros().to_ne_bytes())
+        .chain(captured.to_ne_bytes())
+        .chain(on_wire.to_ne_bytes())
         .chain(kept.iter().copied())
         .collect()
 }
@@ -679,6 +714,27 @@ mod tests {
             Some(packet)
         );
         assert_eq!(frames.first().map(|frame| frame.wall), Some(wall));
+    }
+
+    /// ЗАКОН: всякий род, который писатель объявляет, читатель узнаёт тем же родом, и кадр
+    /// возвращается байт в байт. Обезоружено: род, забытый в списке читателя, краснеет здесь.
+    #[test]
+    fn every_written_link_reads_back_as_itself() {
+        let body = b"\x02\x00\x00\x07\x08\x00\x09\x00\x45\x00\x00\x14".to_vec();
+        let every = [Link::Ethernet, Link::Sll, Link::Sll2, Link::Raw, Link::Nflog];
+        every.into_iter().for_each(|link| {
+            let file: Vec<u8> = opening_of(link)
+                .into_iter()
+                .chain(entry(UNIX_EPOCH, &body, body.len()))
+                .collect();
+            let (frames, broken) = read(&file, Instant::now());
+            assert_eq!(broken, None, "{link:?}");
+            assert_eq!(
+                frames.first().map(|f| (f.link, f.bytes.clone())),
+                Some((link, body.clone())),
+                "{link:?}"
+            );
+        });
     }
 
     /// ПРЕДМЕТ: урезанный кадр помнит, СКОЛЬКО В НЁМ БЫЛО. Приборы считают байты длиной тела, и
