@@ -721,7 +721,13 @@ mod tests {
     #[test]
     fn every_written_link_reads_back_as_itself() {
         let body = b"\x02\x00\x00\x07\x08\x00\x09\x00\x45\x00\x00\x14".to_vec();
-        let every = [Link::Ethernet, Link::Sll, Link::Sll2, Link::Raw, Link::Nflog];
+        let every = [
+            Link::Ethernet,
+            Link::Sll,
+            Link::Sll2,
+            Link::Raw,
+            Link::Nflog,
+        ];
         every.into_iter().for_each(|link| {
             let file: Vec<u8> = opening_of(link)
                 .into_iter()
