@@ -17,7 +17,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::locked;
+use super::{locked, Signal};
 
 /// Почему область отменена. Первая причина остаётся: следующие взводы её не перетирают.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub enum Reason {
     Closing,
     /// Нить с этим именем кончилась ошибкой или паникой — соседи не работают на мёртвое дело.
     Sibling(&'static str),
+    /// Человек попросил уйти.
+    Signal(Signal),
 }
 
 /// Исход ожидания дескриптора.

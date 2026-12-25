@@ -32,8 +32,10 @@
 //! не заменяет, она покрывает всё, что до смерти не доходит.
 
 mod cancel;
+mod signals;
 
 pub use cancel::{Cancel, Reason, Slept, Wait};
+pub use signals::{trap, Signal, TrapError, Untrapped};
 
 use std::any::Any;
 use std::error::Error;
@@ -272,11 +274,16 @@ impl<'scope, 'env> Scope<'scope, 'env> {
     /// Отдать всё в порядке, обратном захвату. Слоты вынимаются целиком: повторно отдать нечего.
     fn unwound(&self, exit: Exit) -> Vec<Unreleased> {
         let slots = std::mem::take(&mut *locked(&self.slots));
-        slots
+        let unreleased = slots
             .iter()
             .rev()
-            .filter_map(|slot| slot.settled(exit))
-            .collect()
+            .filter_map(|slot| {
+                signals::releasing(slot.name);
+                slot.settled(exit)
+            })
+            .collect();
+        signals::releasing("");
+        unreleased
     }
 }
 
