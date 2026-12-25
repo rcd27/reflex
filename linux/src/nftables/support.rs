@@ -8,6 +8,8 @@ pub enum Need {
     OwnedTable,
     /// `socket cgroupv2 level` — 5.13.
     SocketCgroup,
+    /// Снятие элемента, которого нет, — не ошибка (`NFT_MSG_DESTROYSETELEM`) — 6.3.
+    DestroySetElem,
 }
 
 impl Need {
@@ -21,6 +23,7 @@ impl Need {
                 major: 5,
                 minor: 13,
             },
+            Need::DestroySetElem => Kernel { major: 6, minor: 3 },
         }
     }
 }

@@ -13,7 +13,7 @@ mod model;
 mod socket;
 mod support;
 
-pub use batch::{framed, judged, Doing, Framed, Message, Refusal, Sent};
+pub use batch::{framed, judged, Doing, Framed, Message, Refusal, Removal, Sent};
 pub use expr::{CtDir, Verdict};
 pub use model::{
     Absent, Chain, Condition, Counter, Element, Family, Field, Hook, Key, Log, Nfproto, Packet,

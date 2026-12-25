@@ -174,10 +174,33 @@ fn hold() -> Result<(), String> {
         .map_err(|e| format!("пачка: {e:?}"))?;
     owner
         .commit(&[Message::Remove {
-            set,
+            set: set.clone(),
             elements: gone,
         }])
         .map_err(|e| format!("снятие: {e:?}"))?;
+    // nevod#393 п. 1: одна пачка длиннее буфера отправки по умолчанию (~208 КБ) — ядро отвергало
+    // её `EMSGSIZE`, пока буфер не поднимался под пачку.
+    let crowd: Vec<Element> = (0u32..8000)
+        .filter_map(|i| element(&set.key, [10, 1, (i / 256) as u8, (i % 256) as u8], 1000))
+        .collect();
+    owner
+        .commit(&[Message::Add {
+            set: set.clone(),
+            elements: crowd,
+        }])
+        .map_err(|e| format!("большая пачка: {e:?}"))?;
+    // п. 2: 400 подтверждений встают в очередь приёма до первого `recv` и переполняли её
+    // (`ENOBUFS`), исход пачки становился неизвестным.
+    let many: Vec<Message> = (0u32..400)
+        .filter_map(|i| element(&set.key, [10, 2, (i / 256) as u8, (i % 256) as u8], 2000))
+        .map(|e| Message::Add {
+            set: set.clone(),
+            elements: vec![e],
+        })
+        .collect();
+    owner
+        .commit(&many)
+        .map_err(|e| format!("много сообщений: {e:?}"))?;
     println!("ready {path}");
     std::thread::sleep(Duration::from_secs(3600));
     Ok(())
@@ -229,7 +252,13 @@ fn witness() -> Result<bool, String> {
         !cgroup.is_empty(),
     );
     let (listed, text) = nft(&["list", "table", "inet", TABLE]);
-    println!("---- nft list table inet {TABLE}\n{text}----");
+    // Таблица с тысячами элементов — печатаем без них: строки правил и множества, не элементы.
+    let shown: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("tcp . 10."))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    println!("---- nft list table inet {TABLE} (без элементов 10.x)\n{shown}----");
     let expected = [
         "type inet_proto . ipv4_addr . inet_service . ipv4_addr . inet_service",
         // Флаг таймаута `nft` не печатает, когда у множества есть таймаут: видно сам таймаут.
@@ -251,6 +280,14 @@ fn witness() -> Result<bool, String> {
     let removed = verdict(
         "снятый элемент снят (10.0.0.1 . 5000 нет)",
         listed && !text.contains("10.0.0.1"),
+    );
+    let crowded = verdict(
+        "пачка на 8000 элементов применена (последний 10.1.31.63 есть) — буфер отправки",
+        text.contains("10.1.31.63 . 1000"),
+    );
+    let answered = verdict(
+        "пачка из 400 сообщений применена (последний 10.2.1.143 есть) — буфер приёма",
+        text.contains("10.2.1.143 . 2000"),
     );
     // Порядок — тот, в каком правила даны: правило выхода в `look-out` первым, до общего.
     let exit_at = text.find("socket cgroupv2");
@@ -275,7 +312,7 @@ fn witness() -> Result<bool, String> {
     std::thread::sleep(Duration::from_millis(200));
     let (still, _) = nft(&["list", "table", "inet", TABLE]);
     let gone = verdict("после kill -9 держателя таблицы нет", killed && !still);
-    Ok(installed && read && removed && ordered && refused && gone)
+    Ok(installed && read && removed && crowded && answered && ordered && refused && gone)
 }
 
 fn main() {

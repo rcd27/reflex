@@ -14,7 +14,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 use libc::{c_int, c_void, recv, send, socket, AF_NETLINK, MSG_DONTWAIT, SOCK_CLOEXEC, SOCK_RAW};
 
-use super::batch::{framed, judged, Message, Refusal};
+use super::batch::{framed, judged, Framed, Message, Refusal, Removal};
 use super::support::{kernel, supports, Need, Unsupported};
 use crate::netlink::errno;
 
@@ -27,6 +27,8 @@ pub enum NftError {
     /// Машина не умеет того, что нужно, — с причиной (failfast до касания).
     Unsupported(Unsupported),
     Socket(i32),
+    /// Буфер сокета не поднялся под пачку (`setsockopt`): ядро бы её не приняло.
+    Buffer(i32),
     Send(i32),
     Recv(i32),
     /// Ядро не применило пачку — почему.
@@ -37,6 +39,8 @@ pub enum NftError {
 pub struct Owner {
     fd: OwnedFd,
     next: u32,
+    room: Room,
+    removal: Removal,
 }
 
 impl Owner {
@@ -44,28 +48,45 @@ impl Owner {
     pub fn open() -> Result<Owner, NftError> {
         let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .map_err(|e| NftError::Unsupported(Unsupported::Unreadable(e.to_string())))?;
-        kernel(&release)
-            .and_then(|has| supports(has, Need::OwnedTable))
-            .map_err(NftError::Unsupported)?;
+        let has = kernel(&release).map_err(NftError::Unsupported)?;
+        supports(has, Need::OwnedTable).map_err(NftError::Unsupported)?;
         let raw = unsafe { socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER) };
         match raw < 0 {
             true => Err(NftError::Socket(errno())),
-            false => Ok(Owner {
+            false => {
                 // Свежий дескриптор от `socket`, ничей больше.
-                fd: unsafe { OwnedFd::from_raw_fd(raw) },
-                next: 1,
-            }),
+                let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+                capped(&fd).map(|()| Owner {
+                    fd,
+                    next: 1,
+                    room: Room::default(),
+                    removal: Removal::on(has),
+                })
+            }
         }
     }
 
+    /// Как этот владелец снимает элементы: на ядре старше 6.3 снятие отсутствующего откатывает всю
+    /// пачку, и потребителю это знать нужно.
+    pub fn removal(&self) -> Removal {
+        self.removal
+    }
+
     /// Применить пачку: ядро применяет её целиком или не применяет вовсе.
+    ///
+    /// До отправки — два условия, без которых исход пачки неизвестен (nevod#393). Сокет вычитан:
+    /// остатки прошлой пачки (её прервал `ENOBUFS`) судили бы новую чужими номерами. Буферы
+    /// подняты под пачку: ядро отвергает датаграмму длиннее `sk_sndbuf` (`EMSGSIZE`), а все
+    /// подтверждения встают в очередь приёма до первого `recv` и переполняют её (`ENOBUFS`).
     pub fn commit(&mut self, messages: &[Message]) -> Result<(), NftError> {
-        let batch = framed(messages, self.next);
+        let batch = framed(messages, self.next, self.removal);
         self.next = batch
             .sent
             .last()
             .map_or(batch.begin, |s| s.seq)
             .wrapping_add(2);
+        self.cleared()?;
+        self.room = self.room.fitted(&self.fd, &batch)?;
         let sent = unsafe {
             send(
                 self.fd.as_raw_fd(),
@@ -81,6 +102,14 @@ impl Owner {
                 judged(&replies, &batch).map_err(NftError::Refused)
             }
         }
+    }
+
+    /// Вычитать и выбросить остатки прошлой пачки. `ENOBUFS` сообщается один раз и очищается
+    /// чтением — потому вторая попытка; дальше отказ сокета — отказ.
+    fn cleared(&self) -> Result<(), NftError> {
+        self.drained()
+            .or_else(|_overrun| self.drained())
+            .map(|_stale| ())
     }
 
     /// Всё, что лежит в сокете, до опустения (`EAGAIN`). Прерывание сигналом — повтор.
@@ -133,6 +162,79 @@ impl reflex_os::scope::Resource for Owner {
     fn release(self, _: &reflex_os::scope::Exit) -> Result<(), std::convert::Infallible> {
         drop(self.fd);
         Ok(())
+    }
+}
+
+/// Сколько байт сверх длины пачки держать в буфере отправки: ядро сверяет `len > sk_sndbuf - 32`,
+/// и заголовки skb тоже в его счёте.
+const SEND_SLACK: usize = 4096;
+/// Сколько очередь приёма берёт на одно подтверждение: считается не длина `NLMSG_ERROR` (36 байт),
+/// а truesize skb, около килобайта; вдвое — с запасом.
+const REPLY_TRUESIZE: usize = 2048;
+
+/// Сколько буферов сокета уже поднято — повторно не поднимаются.
+#[derive(Debug, Clone, Copy, Default)]
+struct Room {
+    send: usize,
+    receive: usize,
+}
+
+impl Room {
+    /// Буферы под пачку: отправка — её длина, приём — подтверждение на каждое сообщение.
+    fn fitted(self, fd: &OwnedFd, batch: &Framed) -> Result<Room, NftError> {
+        let send = batch.bytes.len() + SEND_SLACK;
+        let receive = (batch.sent.len() + 2) * REPLY_TRUESIZE;
+        let send = match send > self.send {
+            true => raised(fd, (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF), send).map(|()| send)?,
+            false => self.send,
+        };
+        let receive = match receive > self.receive {
+            true => {
+                raised(fd, (libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), receive).map(|()| receive)?
+            }
+            false => self.receive,
+        };
+        Ok(Room { send, receive })
+    }
+}
+
+/// Отказ без эха: без `NETLINK_CAP_ACK` `NLMSG_ERROR` несёт отвергнутое сообщение целиком, и два
+/// отвергнутых куска элементов по 64 КБ переполняли приём — причина отказа терялась (nevod#393).
+/// Флаг есть с 4.3, а владелец и так требует 5.12: не встал — отказ, а не тихая деградация.
+fn capped(fd: &OwnedFd) -> Result<(), NftError> {
+    let on: c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_NETLINK,
+            libc::NETLINK_CAP_ACK,
+            &on as *const c_int as *const c_void,
+            std::mem::size_of::<c_int>() as libc::socklen_t,
+        )
+    };
+    match rc == 0 {
+        true => Ok(()),
+        false => Err(NftError::Socket(errno())),
+    }
+}
+
+/// Поднять буфер сокета: сперва в обход системного потолка (`*BUFFORCE`, нужен `CAP_NET_ADMIN` —
+/// как у `nft`), без прав — обычным, в пределах `wmem_max`/`rmem_max`. Не вышло ни так, ни так —
+/// отказ с причиной, а не пачка, которую ядро не примет.
+fn raised(fd: &OwnedFd, (force, plain): (c_int, c_int), bytes: usize) -> Result<(), NftError> {
+    let value = c_int::try_from(bytes).unwrap_or(c_int::MAX);
+    let set = |option: c_int| unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            &value as *const c_int as *const c_void,
+            std::mem::size_of::<c_int>() as libc::socklen_t,
+        )
+    };
+    match set(force) == 0 || set(plain) == 0 {
+        true => Ok(()),
+        false => Err(NftError::Buffer(errno())),
     }
 }
 

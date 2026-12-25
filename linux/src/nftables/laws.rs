@@ -393,6 +393,7 @@ fn small_batch() -> Framed {
             Message::Set(heard()),
         ],
         7,
+        Removal::Delete,
     )
 }
 
@@ -453,7 +454,7 @@ fn rules_land_in_the_order_given() {
         .filter_map(|v| rule(v).ok())
         .map(Message::Rule)
         .collect();
-    let batch = framed(&messages, 1);
+    let batch = framed(&messages, 1, Removal::Delete);
     let flags: Vec<u16> = std::iter::successors(Some(&batch.bytes[..]), |rest| {
         let len = u32::from_ne_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
         rest.get(len..).filter(|r| !r.is_empty())
@@ -496,7 +497,7 @@ fn a_batch_is_framed_numbered_and_bounded() {
             elements,
         },
     ];
-    let framed = framed(&messages, 100);
+    let framed = framed(&messages, 100, Removal::Delete);
     let headers: Vec<(u32, u16, u32)> = std::iter::successors(Some(&framed.bytes[..]), |rest| {
         let len = u32::from_ne_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
         rest.get(len..).filter(|r| !r.is_empty())
@@ -533,4 +534,57 @@ fn a_batch_is_framed_numbered_and_bounded() {
         framed.sent.len() > 3,
         "элементы разрезаны на несколько сообщений"
     );
+}
+
+/// Снятие элементов — тем сообщением, какое умеет ядро: с 6.3 `DESTROYSETELEM` (отсутствующий — не
+/// ошибка), раньше `DELSETELEM` (nevod#393 п. 3). Флаги у обоих — запрос с подтверждением.
+#[test]
+fn removal_is_the_message_the_kernel_knows() {
+    // Один элемент: пустой список сообщений не даёт вовсе — пачка из BEGIN и END.
+    let gone = Message::Remove {
+        set: heard(),
+        elements: Element::of(
+            &heard().key,
+            &[
+                Value::Proto(6),
+                Value::Addr(Ipv4Addr::LOCALHOST),
+                Value::Port(1),
+                Value::Addr(Ipv4Addr::LOCALHOST),
+                Value::Port(443),
+            ],
+        )
+        .into_iter()
+        .collect(),
+    };
+    let kind = |removal| {
+        let batch = framed(std::slice::from_ref(&gone), 1, removal);
+        // Второе сообщение пачки — после BATCH_BEGIN: тип и флаги из его заголовка.
+        let first = u32::from_ne_bytes([
+            batch.bytes[0],
+            batch.bytes[1],
+            batch.bytes[2],
+            batch.bytes[3],
+        ]) as usize;
+        let m = &batch.bytes[first..];
+        (
+            u16::from_ne_bytes([m[4], m[5]]),
+            u16::from_ne_bytes([m[6], m[7]]),
+        )
+    };
+    assert_eq!(kind(Removal::Destroy), ((10 << 8) | 30, 0x1 | 0x4));
+    assert_eq!(kind(Removal::Delete), ((10 << 8) | 14, 0x1 | 0x4));
+    let at = |major, minor| Kernel { major, minor };
+    assert_eq!(Removal::on(at(6, 3)), Removal::Destroy);
+    assert_eq!(Removal::on(at(6, 2)), Removal::Delete);
+    assert_eq!(Removal::on(at(5, 15)), Removal::Delete);
+}
+
+/// Срок ядру: ноль у ядра — «вечно», потому меньше миллисекунды — одна, а не ноль; огромный —
+/// насыщается, а не усекается по модулю (nevod#393 п. 9).
+#[test]
+fn a_timeout_never_becomes_forever() {
+    assert_eq!(super::batch::millis(Duration::from_micros(300)), 1);
+    assert_eq!(super::batch::millis(Duration::ZERO), 1);
+    assert_eq!(super::batch::millis(Duration::from_secs(600)), 600_000);
+    assert_eq!(super::batch::millis(Duration::MAX), u64::MAX);
 }

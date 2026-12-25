@@ -17,6 +17,28 @@ const NFT_MSG_NEWRULE: u16 = 6;
 const NFT_MSG_NEWSET: u16 = 9;
 const NFT_MSG_NEWSETELEM: u16 = 12;
 const NFT_MSG_DELSETELEM: u16 = 14;
+/// Номер — по ядру (`enum nf_tables_msg_types`) и google/nftables `types.go`.
+const NFT_MSG_DESTROYSETELEM: u16 = 30;
+
+/// Как ядро снимает элементы. `Destroy` (6.3+) отсутствующий элемент ошибкой не считает. `Delete`
+/// на отсутствующем отвечает `ENOENT` и откатывает ВСЮ пачку — у множества с таймаутом это гонка по
+/// построению, и на старом ядре потребитель обязан не снимать то, что ядро могло убрать само
+/// (nevod#393 п. 3; у невода это делает запас `look::swept`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    Destroy,
+    Delete,
+}
+
+impl Removal {
+    /// Как снимать на этом ядре.
+    pub fn on(has: super::support::Kernel) -> Removal {
+        match super::support::supports(has, super::support::Need::DestroySetElem) {
+            Ok(()) => Removal::Destroy,
+            Err(_older) => Removal::Delete,
+        }
+    }
+}
 
 const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
@@ -167,6 +189,14 @@ fn message(kind: u16, flags: u16, seq: u32, body: &[u8]) -> Vec<u8> {
     [header(16 + body.len(), kind, flags, seq), body.to_vec()].concat()
 }
 
+/// Срок в миллисекундах ядра. Ноль у ядра — «вечно», потому меньше миллисекунды округляется ВВЕРХ
+/// до одной, а не в ноль; сверх `u64` — насыщается, а не усекается по модулю (nevod#393).
+pub(crate) fn millis(timeout: std::time::Duration) -> u64 {
+    u64::try_from(timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
 fn be32(kind: u16, value: u32) -> Vec<u8> {
     tlv(kind, &value.to_be_bytes())
 }
@@ -220,7 +250,7 @@ fn parts(message: &Message) -> Vec<(Vec<u8>, usize)> {
                 .unwrap_or_default(),
             be32(10, s.id),
             s.timeout
-                .map(|t| tlv(11, &(t.as_millis() as u64).to_be_bytes()))
+                .map(|t| tlv(11, &millis(t).to_be_bytes()))
                 .unwrap_or_default(),
         ]
         .concat()),
@@ -268,15 +298,19 @@ fn chunks(elements: &[Element]) -> Vec<(Vec<u8>, usize)> {
         .collect()
 }
 
-fn kind_of(message: &Message) -> (u16, u16) {
+fn kind_of(message: &Message, removal: Removal) -> (u16, u16) {
     let create = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+    let remove = match removal {
+        Removal::Destroy => NFT_MSG_DESTROYSETELEM,
+        Removal::Delete => NFT_MSG_DELSETELEM,
+    };
     match message {
         Message::Table(_) => (NFT_MSG_NEWTABLE, create),
         Message::Chain(_) => (NFT_MSG_NEWCHAIN, create),
         Message::Set(_) => (NFT_MSG_NEWSET, create),
         Message::Rule(_) => (NFT_MSG_NEWRULE, create | NLM_F_APPEND),
         Message::Add { .. } => (NFT_MSG_NEWSETELEM, create),
-        Message::Remove { .. } => (NFT_MSG_DELSETELEM, NLM_F_REQUEST | NLM_F_ACK),
+        Message::Remove { .. } => (remove, NLM_F_REQUEST | NLM_F_ACK),
     }
 }
 
@@ -299,12 +333,13 @@ fn doing(message: &Message, elements: usize) -> Doing {
     }
 }
 
-/// Пачка с номерами от `first`: BEGIN, сообщения, END. Номера строго растут.
-pub fn framed(messages: &[Message], first: u32) -> Framed {
+/// Пачка с номерами от `first`: BEGIN, сообщения, END. Номера строго растут. Снятие элементов —
+/// тем способом, какой умеет ядро (`removal`).
+pub fn framed(messages: &[Message], first: u32, removal: Removal) -> Framed {
     let bodies: Vec<(u16, u16, Doing, Vec<u8>)> = messages
         .iter()
         .flat_map(|m| {
-            let (kind, flags) = kind_of(m);
+            let (kind, flags) = kind_of(m, removal);
             parts(m)
                 .into_iter()
                 .map(move |(part, count)| (kind, flags, doing(m, count), part))
