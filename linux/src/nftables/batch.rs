@@ -21,6 +21,10 @@ const NFT_MSG_DELSETELEM: u16 = 14;
 const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
 const NLM_F_CREATE: u16 = 0x400;
+/// Правило — в конец цепочки, как `nft add rule`. Без флага ядро ставит правило В НАЧАЛО, и
+/// правила пачки ложились в обратном порядке (станция 25.12: правило выхода оказалось за общим, и
+/// первый пакет выхода копировался без префикса).
+const NLM_F_APPEND: u16 = 0x800;
 
 const NFT_TABLE_F_OWNER: u32 = 0x2;
 const NFT_SET_TIMEOUT: u32 = 0x10;
@@ -270,7 +274,7 @@ fn kind_of(message: &Message) -> (u16, u16) {
         Message::Table(_) => (NFT_MSG_NEWTABLE, create),
         Message::Chain(_) => (NFT_MSG_NEWCHAIN, create),
         Message::Set(_) => (NFT_MSG_NEWSET, create),
-        Message::Rule(_) => (NFT_MSG_NEWRULE, create),
+        Message::Rule(_) => (NFT_MSG_NEWRULE, create | NLM_F_APPEND),
         Message::Add { .. } => (NFT_MSG_NEWSETELEM, create),
         Message::Remove { .. } => (NFT_MSG_DELSETELEM, NLM_F_REQUEST | NLM_F_ACK),
     }

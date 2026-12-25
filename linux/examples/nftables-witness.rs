@@ -232,7 +232,9 @@ fn witness() -> Result<bool, String> {
     println!("---- nft list table inet {TABLE}\n{text}----");
     let expected = [
         "type inet_proto . ipv4_addr . inet_service . ipv4_addr . inet_service",
-        "flags timeout",
+        // Флаг таймаута `nft` не печатает, когда у множества есть таймаут: видно сам таймаут.
+        "timeout 10m",
+        "flags owner",
         "tcp . 192.168.2.244 . 48782 . 82.40.49.230 . 443",
         "hook output",
         "hook forward",
@@ -250,6 +252,13 @@ fn witness() -> Result<bool, String> {
         "снятый элемент снят (10.0.0.1 . 5000 нет)",
         listed && !text.contains("10.0.0.1"),
     );
+    // Порядок — тот, в каком правила даны: правило выхода в `look-out` первым, до общего.
+    let exit_at = text.find("socket cgroupv2");
+    let general_at = text.find("!= @heard");
+    let ordered = verdict(
+        "правила в порядке пачки: правило выхода раньше общего",
+        matches!((exit_at, general_at), (Some(e), Some(g)) if e < g),
+    );
     let (foreign, said) = nft(&[
         "add",
         "element",
@@ -266,7 +275,7 @@ fn witness() -> Result<bool, String> {
     std::thread::sleep(Duration::from_millis(200));
     let (still, _) = nft(&["list", "table", "inet", TABLE]);
     let gone = verdict("после kill -9 держателя таблицы нет", killed && !still);
-    Ok(installed && read && removed && refused && gone)
+    Ok(installed && read && removed && ordered && refused && gone)
 }
 
 fn main() {

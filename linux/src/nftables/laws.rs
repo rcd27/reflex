@@ -442,6 +442,29 @@ fn every_kernel_answer_finds_its_message() {
     assert_eq!(judged(&torn, &batch), Ok(()));
 }
 
+/// ЗАКОН порядка: правила ложатся в цепочку в том порядке, в каком даны, — каждое `NEWRULE`
+/// просит дописать в конец (`NLM_F_APPEND`). Без флага ядро вставляет в начало, и пачка
+/// переворачивалась (станция 25.12: правило выхода встало за общим).
+#[test]
+fn rules_land_in_the_order_given() {
+    let rule = |verdict| Rule::new(&look_out(), Vec::new(), None, Some(verdict));
+    let messages: Vec<Message> = [Verdict::Return, Verdict::Accept]
+        .into_iter()
+        .filter_map(|v| rule(v).ok())
+        .map(Message::Rule)
+        .collect();
+    let batch = framed(&messages, 1);
+    let flags: Vec<u16> = std::iter::successors(Some(&batch.bytes[..]), |rest| {
+        let len = u32::from_ne_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        rest.get(len..).filter(|r| !r.is_empty())
+    })
+    .filter(|m| u16::from_ne_bytes([m[4], m[5]]) == (10 << 8) | 6)
+    .map(|m| u16::from_ne_bytes([m[6], m[7]]))
+    .collect();
+    assert_eq!(flags.len(), 2);
+    assert!(flags.iter().all(|f| f & 0x800 != 0), "{flags:x?}");
+}
+
 /// ЗАКОН пачки: BEGIN первым, END последним, номера строго растут, опись совпадает с заголовками.
 /// Элементы режутся так, что ни одно тело не длиннее u16, и опись считает каждый элемент ровно раз.
 #[test]
