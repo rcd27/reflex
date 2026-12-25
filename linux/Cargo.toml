@@ -80,6 +80,11 @@ required-features = ["certify"]
 # объяснять словами: `detect → filter → action → inject` без единого ручного индекса в байты.
 # Пример, а не тест: ему нужны живое ядро и права, то есть УСТРОЙСТВО.
 [[example]]
+name = "nftables-witness"
+path = "examples/nftables-witness.rs"
+required-features = ["nftables"]
+
+[[example]]
 name = "nfq-engine"
 path = "examples/nfq-engine.rs"
 required-features = ["nfqueue"]
