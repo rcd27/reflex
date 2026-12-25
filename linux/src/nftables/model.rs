@@ -154,18 +154,24 @@ impl Value {
 }
 
 /// Элемент множества — ключ, сверенный с ключом множества при постройке.
+/// Элемент помнит, против какого ключа построен: сообщение с элементами чужого ключа отвергается у
+/// двери (`Owner::commit`), а не нарезается по длине первого и не усекается молча (nevod#393).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Element(Vec<u8>);
+pub struct Element(Vec<u8>, Key);
 
 impl Element {
     pub fn of(key: &Key, values: &[Value]) -> Option<Element> {
         let matches =
             values.len() == key.0.len() && values.iter().zip(&key.0).all(|(v, f)| v.field() == *f);
-        matches.then(|| Element(values.iter().flat_map(|v| v.cell()).collect()))
+        matches.then(|| Element(values.iter().flat_map(|v| v.cell()).collect(), key.clone()))
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    pub(crate) fn key(&self) -> &Key {
+        &self.1
     }
 }
 
@@ -283,6 +289,43 @@ pub struct Rule {
 pub enum Unbuilt {
     /// `socket` на хуке, где ядро его не видит (`nft_socket_validate`).
     SocketOnHook(Hook),
+    /// Префикс журнала длиннее, чем ядро держит (`NF_LOG_PREFIXLEN` — 128 с нулём): ядро ответило бы
+    /// `ERANGE` и откатило всю пачку.
+    LongPrefix(usize),
+    /// Уровень cgroup сверх того, что ядро сравнивает (`socket cgroupv2 level` — не больше 255).
+    DeepCgroup(u32),
+    /// Проверка по адресам IPv4 в inet-цепочке без `meta nfproto ipv4` перед ней: IPv6-пакет читался
+    /// бы по тем же смещениям, и инвертированная проверка срабатывала бы почти на каждом. `nft`
+    /// вставляет эту зависимость сам, словарь требует её явно (nevod#393).
+    Unfamilied,
+}
+
+/// Самый длинный префикс журнала без завершающего нуля.
+const PREFIX_MAX: usize = 127;
+/// Самый глубокий уровень cgroup, что сравнивает ядро.
+const LEVEL_MAX: u32 = 255;
+
+/// Адреса IPv4 в inet-цепочке читаются только после проверки семейства.
+fn familied(family: Family, conditions: &[Condition]) -> bool {
+    let reads_v4 = |c: &Condition| match c {
+        Condition::Absent(absent) => absent
+            .tuple
+            .iter()
+            .any(|p| matches!(p, Packet::Saddr | Packet::Daddr)),
+        Condition::Nfproto(_)
+        | Condition::Direction(_)
+        | Condition::Counted { .. }
+        | Condition::Cgroup { .. } => false,
+    };
+    let first_v4_read = conditions.iter().position(reads_v4);
+    let guarded = conditions
+        .iter()
+        .position(|c| matches!(c, Condition::Nfproto(Nfproto::Ipv4)));
+    match (family, first_v4_read, guarded) {
+        (Family::Ipv4, _, _) | (Family::Inet, None, _) => true,
+        (Family::Inet, Some(read), Some(guard)) => guard < read,
+        (Family::Inet, Some(_), None) => false,
+    }
 }
 
 impl Rule {
@@ -295,9 +338,33 @@ impl Rule {
         let socketed = conditions
             .iter()
             .any(|c| matches!(c, Condition::Cgroup { .. }));
-        match socketed && !chain.hook.sees_socket() {
-            true => Err(Unbuilt::SocketOnHook(chain.hook)),
-            false => Ok(Rule {
+        let prefix = log
+            .as_ref()
+            .and_then(|l| l.prefix.as_ref())
+            .map_or(0, String::len);
+        let deepest = conditions
+            .iter()
+            .filter_map(|c| match c {
+                Condition::Cgroup { level, .. } => Some(*level),
+                Condition::Nfproto(_)
+                | Condition::Direction(_)
+                | Condition::Counted { .. }
+                | Condition::Absent(_) => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let refused = [
+            (socketed && !chain.hook.sees_socket()).then_some(Unbuilt::SocketOnHook(chain.hook)),
+            (prefix > PREFIX_MAX).then_some(Unbuilt::LongPrefix(prefix)),
+            (deepest > LEVEL_MAX).then_some(Unbuilt::DeepCgroup(deepest)),
+            (!familied(chain.family, &conditions)).then_some(Unbuilt::Unfamilied),
+        ]
+        .into_iter()
+        .flatten()
+        .next();
+        match refused {
+            Some(why) => Err(why),
+            None => Ok(Rule {
                 family: chain.family,
                 table: chain.table.clone(),
                 chain: chain.name.clone(),

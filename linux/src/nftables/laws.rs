@@ -588,3 +588,84 @@ fn a_timeout_never_becomes_forever() {
     assert_eq!(super::batch::millis(Duration::from_secs(600)), 600_000);
     assert_eq!(super::batch::millis(Duration::MAX), u64::MAX);
 }
+
+/// Невозможное у ядра непостроимо в словаре (сверка с google/nftables, nevod#393): префикс журнала
+/// длиннее 127 байт, уровень cgroup сверх 255, адреса IPv4 в inet-цепочке без `meta nfproto ipv4`
+/// перед ними. Каждое ядро отвергло бы посреди пачки — словарь отказывает до неё.
+#[test]
+fn what_the_kernel_refuses_is_unbuilt() {
+    let tuple = || {
+        Absent::of(
+            &heard(),
+            vec![
+                Packet::L4proto,
+                Packet::Saddr,
+                Packet::Sport,
+                Packet::Daddr,
+                Packet::Dport,
+            ],
+        )
+        .unwrap_or_else(|| unreachable!())
+    };
+    let logged = |prefix: &str| {
+        Some(Log {
+            group: 110,
+            prefix: Some(prefix.to_owned()),
+        })
+    };
+    let built = |conditions: Vec<Condition>, log: Option<Log>| {
+        Rule::new(&look_out(), conditions, log, None).err()
+    };
+    assert_eq!(built(Vec::new(), logged(&"x".repeat(127))), None);
+    assert_eq!(
+        built(Vec::new(), logged(&"x".repeat(128))),
+        Some(Unbuilt::LongPrefix(128))
+    );
+    let cgroup = |level| Condition::Cgroup { level, id: 1 };
+    assert_eq!(built(vec![cgroup(255)], None), None);
+    assert_eq!(
+        built(vec![cgroup(256)], None),
+        Some(Unbuilt::DeepCgroup(256))
+    );
+    let v4 = Condition::Nfproto(Nfproto::Ipv4);
+    assert_eq!(
+        built(vec![Condition::Absent(tuple())], None),
+        Some(Unbuilt::Unfamilied)
+    );
+    assert_eq!(
+        built(vec![Condition::Absent(tuple()), v4.clone()], None),
+        Some(Unbuilt::Unfamilied),
+        "проверка семейства ПОСЛЕ чтения адресов — не защита"
+    );
+    assert_eq!(built(vec![v4, Condition::Absent(tuple())], None), None);
+}
+
+/// Элементы чужого ключа отвергаются у двери: нарезка по длине первого и молчаливое усечение длины
+/// атрибута не случаются (nevod#393).
+#[test]
+fn elements_of_a_foreign_key_are_refused_at_the_door() {
+    let narrow = Key::new(vec![Field::InetProto]).unwrap_or_else(|| unreachable!());
+    let foreign = Element::of(&narrow, &[Value::Proto(6)]).unwrap_or_else(|| unreachable!());
+    let own = Element::of(
+        &heard().key,
+        &[
+            Value::Proto(6),
+            Value::Addr(Ipv4Addr::LOCALHOST),
+            Value::Port(1),
+            Value::Addr(Ipv4Addr::LOCALHOST),
+            Value::Port(443),
+        ],
+    )
+    .unwrap_or_else(|| unreachable!());
+    let add = |elements| {
+        [Message::Add {
+            set: heard(),
+            elements,
+        }]
+    };
+    assert_eq!(super::socket::mismatched(&add(vec![own.clone()])), None);
+    assert_eq!(
+        super::socket::mismatched(&add(vec![own, foreign])),
+        Some("heard".to_owned())
+    );
+}

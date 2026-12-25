@@ -29,6 +29,15 @@ pub enum NftError {
     Socket(i32),
     /// Буфер сокета не поднялся под пачку (`setsockopt`): ядро бы её не приняло.
     Buffer(i32),
+    /// Буфер поднялся меньше нужного — ядро урезало до системного потолка (нет `CAP_NET_ADMIN`).
+    Cramped {
+        needed: usize,
+        got: usize,
+    },
+    /// В сообщении множества — элементы чужого ключа; пачка не отправлена.
+    Mismatched {
+        set: String,
+    },
     Send(i32),
     Recv(i32),
     /// Ядро не применило пачку — почему.
@@ -56,10 +65,10 @@ impl Owner {
             false => {
                 // Свежий дескриптор от `socket`, ничей больше.
                 let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-                capped(&fd).map(|()| Owner {
+                capped(&fd).and_then(|()| Room::of(&fd)).map(|room| Owner {
                     fd,
                     next: 1,
-                    room: Room::default(),
+                    room,
                     removal: Removal::on(has),
                 })
             }
@@ -79,6 +88,7 @@ impl Owner {
     /// подняты под пачку: ядро отвергает датаграмму длиннее `sk_sndbuf` (`EMSGSIZE`), а все
     /// подтверждения встают в очередь приёма до первого `recv` и переполняют её (`ENOBUFS`).
     pub fn commit(&mut self, messages: &[Message]) -> Result<(), NftError> {
+        mismatched(messages).map_or(Ok(()), |set| Err(NftError::Mismatched { set }))?;
         let batch = framed(messages, self.next, self.removal);
         self.next = batch
             .sent
@@ -165,6 +175,17 @@ impl reflex_os::scope::Resource for Owner {
     }
 }
 
+/// Первое множество, в чьё сообщение попали элементы чужого ключа.
+pub(super) fn mismatched(messages: &[Message]) -> Option<String> {
+    messages.iter().find_map(|m| match m {
+        Message::Add { set, elements } | Message::Remove { set, elements } => elements
+            .iter()
+            .any(|e| *e.key() != set.key)
+            .then(|| set.name.clone()),
+        Message::Table(_) | Message::Chain(_) | Message::Set(_) | Message::Rule(_) => None,
+    })
+}
+
 /// Сколько байт сверх длины пачки держать в буфере отправки: ядро сверяет `len > sk_sndbuf - 32`,
 /// и заголовки skb тоже в его счёте.
 const SEND_SLACK: usize = 4096;
@@ -172,29 +193,77 @@ const SEND_SLACK: usize = 4096;
 /// а truesize skb, около килобайта; вдвое — с запасом.
 const REPLY_TRUESIZE: usize = 2048;
 
-/// Сколько буферов сокета уже поднято — повторно не поднимаются.
-#[derive(Debug, Clone, Copy, Default)]
+/// Буферы сокета, как их видит ядро (`getsockopt`). Только растут: начинаются с системного
+/// умолчания, а не с нуля — маленькая пачка опускала бы приём ниже `rmem_default`, и от `ENOBUFS`
+/// защищала бы одна оценка truesize (сверка с google/nftables, nevod#393).
+#[derive(Debug, Clone, Copy)]
 struct Room {
     send: usize,
     receive: usize,
 }
 
 impl Room {
+    fn of(fd: &OwnedFd) -> Result<Room, NftError> {
+        Ok(Room {
+            send: size(fd, libc::SO_SNDBUF)?,
+            receive: size(fd, libc::SO_RCVBUF)?,
+        })
+    }
+
     /// Буферы под пачку: отправка — её длина, приём — подтверждение на каждое сообщение.
     fn fitted(self, fd: &OwnedFd, batch: &Framed) -> Result<Room, NftError> {
         let send = batch.bytes.len() + SEND_SLACK;
         let receive = (batch.sent.len() + 2) * REPLY_TRUESIZE;
-        let send = match send > self.send {
-            true => raised(fd, (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF), send).map(|()| send)?,
-            false => self.send,
-        };
-        let receive = match receive > self.receive {
-            true => {
-                raised(fd, (libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), receive).map(|()| receive)?
-            }
-            false => self.receive,
-        };
-        Ok(Room { send, receive })
+        Ok(Room {
+            send: grown(fd, (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF), self.send, send)?,
+            receive: grown(
+                fd,
+                (libc::SO_RCVBUFFORCE, libc::SO_RCVBUF),
+                self.receive,
+                receive,
+            )?,
+        })
+    }
+}
+
+/// Буфер не меньше `needed`: хватает — как есть; нет — поднять и ПРОЧЕСТЬ, что встало. Без прав
+/// обычный `SO_*BUF` ядро молча урезает до `wmem_max`/`rmem_max` (контейнер с userns), и верить
+/// установке значило бы слать пачку, которую ядро не примет; `nft` тоже читает обратно.
+fn grown(
+    fd: &OwnedFd,
+    options: (c_int, c_int),
+    has: usize,
+    needed: usize,
+) -> Result<usize, NftError> {
+    match has >= needed {
+        true => Ok(has),
+        false => raised(fd, options, needed)
+            .and_then(|()| size(fd, options.1))
+            .and_then(|got| match got >= needed {
+                true => Ok(got),
+                false => Err(NftError::Cramped { needed, got }),
+            }),
+    }
+}
+
+/// Буфер, как его считает ядро (с его удвоением на служебное).
+fn size(fd: &OwnedFd, option: c_int) -> Result<usize, NftError> {
+    let blank: c_int = 0;
+    // Край FFI: getsockopt(2) пишет значение и длину В буферы, потому они изменяемы.
+    let mut value = blank;
+    let mut len = std::mem::size_of::<c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            option,
+            &mut value as *mut c_int as *mut c_void,
+            &mut len,
+        )
+    };
+    match rc == 0 {
+        true => Ok(usize::try_from(value).unwrap_or(0)),
+        false => Err(NftError::Buffer(errno())),
     }
 }
 
