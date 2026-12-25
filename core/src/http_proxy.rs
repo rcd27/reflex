@@ -79,9 +79,139 @@ pub fn verdict(code: u16) -> Verdict {
     }
 }
 
+/// Что сказал запрос клиента (RFC 9112 §3): цель — в строке запроса или в `Host`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// Заголовки ещё не кончились.
+    More,
+    /// Не HTTP-запрос.
+    NotHttp,
+    /// `CONNECT` (authority-form, только у прокси): туннель к `host`; данные туннеля идут с `end`.
+    Connect { host: String, end: usize },
+    /// Запрос к ресурсу: absolute-form (запрос к прокси) или origin-form с `Host` (§3.2).
+    Resource { host: Option<String> },
+}
+
+/// Длиннее заголовков запроса не ждём: дальше это не голова, а тело.
+const HEAD_MAX: usize = 8 * 1024;
+
+/// Запрос клиента из начала потока: строка запроса и заголовки до пустой строки.
+pub fn asked(glued: &[u8]) -> Asked {
+    let method_ok = glued
+        .iter()
+        .take_while(|b| **b != b' ')
+        .all(|b| b.is_ascii_uppercase());
+    let head_end = glued.windows(4).position(|w| w == b"\r\n\r\n");
+    match (method_ok, head_end, glued.len() > HEAD_MAX) {
+        (false, _, _) | (true, None, true) => Asked::NotHttp,
+        (true, None, false) => Asked::More,
+        (true, Some(end), _) => std::str::from_utf8(&glued[..end])
+            .ok()
+            .map_or(Asked::NotHttp, |head| resolved(head, end + 4)),
+    }
+}
+
+fn resolved(head: &str, end: usize) -> Asked {
+    let lines: Vec<&str> = head.split("\r\n").collect();
+    let line: Vec<&str> = lines
+        .first()
+        .map(|l| l.split(' ').collect())
+        .unwrap_or_default();
+    let header = |name: &str| {
+        lines.iter().skip(1).find_map(|l| {
+            l.split_once(':')
+                .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.trim())
+        })
+    };
+    match line.as_slice() {
+        ["CONNECT", authority, version] if version.starts_with("HTTP/1.") => Asked::Connect {
+            host: host_of(authority).to_owned(),
+            end,
+        },
+        [_method, target, version] if version.starts_with("HTTP/1.") => {
+            let absolute = ["http://", "https://"]
+                .iter()
+                .find_map(|scheme| target.strip_prefix(scheme))
+                .map(|rest| rest.split('/').next().unwrap_or_default());
+            Asked::Resource {
+                host: absolute
+                    .or_else(|| header("host"))
+                    .map(|authority| host_of(authority).to_owned())
+                    .filter(|host| !host.is_empty()),
+            }
+        }
+        _other => Asked::NotHttp,
+    }
+}
+
+/// Хост из authority: без `userinfo@` и без порта; IPv6 — без скобок.
+fn host_of(authority: &str) -> &str {
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    match hostport.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(v6),
+        None => hostport.split(':').next().unwrap_or(hostport),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `CONNECT` — хост без порта, данные туннеля — после пустой строки.
+    #[test]
+    fn a_connect_names_its_target_and_where_the_tunnel_starts() {
+        let request =
+            b"CONNECT static.xx.fbcdn.net:443 HTTP/1.1\r\nHost: static.xx.fbcdn.net:443\r\n\r\n";
+        let glued: Vec<u8> = request.iter().copied().chain(*b"\x16\x03\x01").collect();
+        assert_eq!(
+            asked(&glued),
+            Asked::Connect {
+                host: "static.xx.fbcdn.net".into(),
+                end: request.len()
+            }
+        );
+    }
+
+    /// Запрос к прокси — хост из absolute-form; к серверу — из `Host`; IPv6 без скобок.
+    #[test]
+    fn a_resource_is_named_by_its_uri_or_host() {
+        let named = |bytes: &[u8]| match asked(bytes) {
+            Asked::Resource { host } => host,
+            other => panic!("ждали запрос к ресурсу, пришло {other:?}"),
+        };
+        assert_eq!(
+            named(b"GET http://firefox-portal-detection.com/success.txt?ipv4 HTTP/1.1\r\nHost: x\r\n\r\n"),
+            Some("firefox-portal-detection.com".into())
+        );
+        assert_eq!(
+            named(b"GET /index.html HTTP/1.1\r\nUser-Agent: a\r\nhost: example.org:8080\r\n\r\n"),
+            Some("example.org".into())
+        );
+        assert_eq!(
+            named(b"GET / HTTP/1.0\r\nHost: [2001:db8::1]:80\r\n\r\n"),
+            Some("2001:db8::1".into())
+        );
+        assert_eq!(named(b"GET / HTTP/1.0\r\n\r\n"), None);
+    }
+
+    /// ЗАКОН: всякий префикс заголовков — «ещё»; чужой провод — не HTTP сразу.
+    #[test]
+    fn every_prefix_waits_and_a_foreign_wire_is_refused_at_once() {
+        let request = b"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n";
+        (0..request.len()).for_each(|cut| {
+            assert_eq!(asked(&request[..cut]), Asked::More, "срез {cut}");
+        });
+        [
+            &[0x16u8, 3, 1][..],
+            &[5, 1, 0],
+            b"get / HTTP/1.1\r\n\r\n",
+            b"GET / SPDY/3\r\n\r\n",
+        ]
+        .iter()
+        .for_each(|wire| assert_eq!(asked(wire), Asked::NotHttp, "{wire:?}"));
+        assert_eq!(asked(&vec![b'G'; HEAD_MAX + 1]), Asked::NotHttp);
+    }
 
     #[test]
     fn the_request_is_authority_form() {

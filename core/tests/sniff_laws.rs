@@ -191,6 +191,23 @@ fn socks_split() -> Vec<Head> {
         .collect()
 }
 
+/// Разговор через HTTP-прокси, нарезанный по 5 байт: `CONNECT` с заголовками и приветствие TLS
+/// легли поперёк сегментов.
+fn http_split() -> Vec<Head> {
+    let stream: Vec<u8> =
+        b"CONNECT static.xx.fbcdn.net:443 HTTP/1.1\r\nHost: static.xx.fbcdn.net:443\r\n\r\n"
+            .iter()
+            .copied()
+            .chain(tls::build_client_hello("scontent.xx.fbcdn.net"))
+            .collect();
+    std::iter::once(Head::Opened { seq: 899 })
+        .chain(stream.chunks(5).enumerate().map(|(n, chunk)| Head::Stream {
+            seq: 900 + (n * 5) as u32,
+            bytes: chunk.to_vec(),
+        }))
+        .collect()
+}
+
 fn wires() -> Vec<(&'static str, Vec<Head>)> {
     vec![
         ("chrome_hello", chrome()),
@@ -200,6 +217,7 @@ fn wires() -> Vec<(&'static str, Vec<Head>)> {
         ("initials_apart", initials_apart()),
         ("socks_split", socks_split()),
         ("chrome_quic_padded", chrome_quic_padded()),
+        ("http_split", http_split()),
     ]
 }
 
@@ -214,6 +232,7 @@ fn every_wire_is_named() {
         ("initials_apart", "www.google.com"),
         ("socks_split", "youtube.com"),
         ("chrome_quic_padded", "youtube.com"),
+        ("http_split", "static.xx.fbcdn.net"),
     ];
     wires()
         .into_iter()

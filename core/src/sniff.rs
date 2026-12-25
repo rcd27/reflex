@@ -18,7 +18,7 @@ use crate::splice::by_offset;
 use crate::tls::{self, Ech, RecordNeed};
 use crate::types::{TcpFlags, TcpSegment};
 use crate::word::{Conversation, Word};
-use crate::{quic, socks5, stun};
+use crate::{http_proxy, quic, socks5, stun};
 
 /// Голова разговора от КЛИЕНТА. Байты владеются: у `Mealy::In` своего лайфтайма нет.
 ///
@@ -68,6 +68,10 @@ pub enum Wire {
     /// Разговор отдан SOCKS5-прокси: имя — адресат `CONNECT` (как `Destination` входящего SOCKS у
     /// sing-box), а если там адрес — SNI приветствия, идущего следом по тому же потоку.
     Socks,
+    /// HTTP-запрос (RFC 9112 §3): цель названа строкой запроса — `CONNECT` к прокси (имя —
+    /// адресат туннеля, а если там адрес — SNI приветствия следом, как у SOCKS), absolute-form к
+    /// прокси — или заголовком `Host` у запроса к серверу, как `http`-сниф sing-box.
+    Http,
 }
 
 /// Имя из приветствия и признак ECH рядом. При `Ech::Offered` имя МОЖЕТ быть внешним
@@ -240,6 +244,8 @@ fn stream(start: u32, pieces: Vec<(u64, Vec<u8>)>) -> (Gathered, Heard) {
     let glued = by_offset(&pieces);
     match glued.first() {
         Some(&socks5::VERSION) => socks(start, pieces, &glued),
+        // Метод HTTP — заглавные латинские; первый байт TLS (0x16) и SOCKS (0x05) — не они.
+        Some(first) if first.is_ascii_uppercase() => http(start, pieces, &glued),
         Some(_) | None => tls_stream(start, pieces, &glued),
     }
 }
@@ -349,38 +355,80 @@ fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, He
             },
         ),
         Asked::Connect { domain, end } => {
-            let inner = &glued[end..];
-            let named = |sni: Option<String>, ech: Ech| {
-                domain
-                    .clone()
-                    .or(sni)
+            tunneled(start, pieces, &glued[end..], domain, Wire::Socks)
+        }
+    }
+}
+
+/// Разговор, отданный HTTP-клиентом: `CONNECT` — туннель, как у SOCKS; запрос к ресурсу назван
+/// сразу (приветствия за ним нет). Адрес вместо имени — не имя: назовёт приветствие либо никто.
+fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
+    let domain = |host: String| (host.parse::<std::net::IpAddr>().is_err()).then_some(host);
+    match http_proxy::asked(glued) {
+        http_proxy::Asked::More => waiting(start, pieces),
+        http_proxy::Asked::NotHttp => tls_stream(start, pieces, glued),
+        http_proxy::Asked::Connect { host, end } => {
+            tunneled(start, pieces, &glued[end..], domain(host), Wire::Http)
+        }
+        http_proxy::Asked::Resource { host } => (
+            Gathered::Settled,
+            Heard {
+                wire: Disclosed::Spoken(Wire::Http),
+                host: host
+                    .and_then(domain)
                     .map(|name| {
                         Disclosed::Spoken(Host {
                             name: name.into_boxed_str(),
-                            ech,
+                            ech: Ech::Absent,
                         })
                     })
-                    .unwrap_or(Disclosed::Silent)
-            };
-            match tls::record_need(inner) {
-                RecordNeed::Complete => (
-                    Gathered::Settled,
-                    Heard {
-                        wire: proxied,
-                        host: named(tls::sni(inner).map(|sni| sni.name), tls::ech(inner)),
-                    },
-                ),
-                // Данные пошли и это не TLS: приветствия не будет, ECH не предложен.
-                RecordNeed::NotTls => (
-                    Gathered::Settled,
-                    Heard {
-                        wire: proxied,
-                        host: named(None, Ech::Absent),
-                    },
-                ),
-                RecordNeed::More { .. } => waiting(start, pieces),
-            }
-        }
+                    .unwrap_or(Disclosed::Silent),
+            },
+        ),
+    }
+}
+
+/// Туннель прокси (`CONNECT` SOCKS5 или HTTP): имя — адресат, а если адресат — адрес, SNI
+/// приветствия следом; ECH — из приветствия. Знание выдаётся, когда судимо приветствие: имя и
+/// признак рядом с ним — одно слово, и выдать имя раньше значило бы потом спорить с собой о
+/// признаке.
+fn tunneled(
+    start: u32,
+    pieces: Vec<(u64, Vec<u8>)>,
+    inner: &[u8],
+    domain: Option<String>,
+    wire: Wire,
+) -> (Gathered, Heard) {
+    let proxied = Disclosed::Spoken(wire);
+    let named = |sni: Option<String>, ech: Ech| {
+        domain
+            .clone()
+            .or(sni)
+            .map(|name| {
+                Disclosed::Spoken(Host {
+                    name: name.into_boxed_str(),
+                    ech,
+                })
+            })
+            .unwrap_or(Disclosed::Silent)
+    };
+    match tls::record_need(inner) {
+        RecordNeed::Complete => (
+            Gathered::Settled,
+            Heard {
+                wire: proxied,
+                host: named(tls::sni(inner).map(|sni| sni.name), tls::ech(inner)),
+            },
+        ),
+        // Данные пошли и это не TLS: приветствия не будет, ECH не предложен.
+        RecordNeed::NotTls => (
+            Gathered::Settled,
+            Heard {
+                wire: proxied,
+                host: named(None, Ech::Absent),
+            },
+        ),
+        RecordNeed::More { .. } => waiting(start, pieces),
     }
 }
 
@@ -671,6 +719,52 @@ mod tests {
         let heard = opened(socks_stream(false, socks5::UDP_ASSOCIATE, &target, &[]));
         assert_eq!(heard.wire, Disclosed::Spoken(Wire::Socks));
         assert_eq!(heard.host, Disclosed::Silent);
+    }
+
+    /// `CONNECT` HTTP-прокси к домену: имя — адресат, ECH — из приветствия следом.
+    #[test]
+    fn an_http_connect_names_its_target() {
+        let hello = with_ech(&tls::build_client_hello("scontent-fra5-1.xx.fbcdn.net"));
+        let request =
+            b"CONNECT static.xx.fbcdn.net:443 HTTP/1.1\r\nHost: static.xx.fbcdn.net:443\r\n\r\n";
+        let heard = opened([request.as_slice(), &hello].concat());
+        assert_eq!(heard.wire, Disclosed::Spoken(Wire::Http));
+        assert_eq!(
+            heard.host,
+            Disclosed::Spoken(Host {
+                name: "static.xx.fbcdn.net".into(),
+                ech: Ech::Offered { draft: 0xfe0d },
+            })
+        );
+    }
+
+    /// `CONNECT` к адресу — имя у приветствия; запрос пришёл, приветствия ещё нет — ждать.
+    #[test]
+    fn an_http_connect_to_an_address_is_named_by_the_hello() {
+        let request = b"CONNECT 142.250.1.1:443 HTTP/1.1\r\n\r\n";
+        assert_eq!(opened(request.to_vec()), unheard());
+        let hello = tls::build_client_hello("www.youtube.com");
+        let heard = opened([request.as_slice(), &hello].concat());
+        assert_eq!(heard.wire, Disclosed::Spoken(Wire::Http));
+        assert!(matches!(&heard.host, Disclosed::Spoken(h) if &*h.name == "www.youtube.com"));
+    }
+
+    /// Запрос к ресурсу назван сразу: absolute-form к прокси, `Host` к серверу; адрес — не имя.
+    #[test]
+    fn an_http_request_is_named_at_once() {
+        let name = |request: &[u8]| opened(request.to_vec()).host;
+        assert!(matches!(
+            name(b"GET http://firefox-portal-detection.com/success.txt HTTP/1.1\r\n\r\n"),
+            Disclosed::Spoken(h) if &*h.name == "firefox-portal-detection.com"
+        ));
+        assert!(matches!(
+            name(b"GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"),
+            Disclosed::Spoken(h) if &*h.name == "example.org" && h.ech == Ech::Absent
+        ));
+        assert_eq!(
+            name(b"GET / HTTP/1.1\r\nHost: 10.0.0.1\r\n\r\n"),
+            Disclosed::Silent
+        );
     }
 
     /// Привязка STUN узнаётся видом провода, имени у неё нет — как у sing-box.
