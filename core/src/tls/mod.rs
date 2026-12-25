@@ -497,22 +497,28 @@ pub(crate) fn recorded(handshake: &[u8]) -> Option<Vec<u8>> {
     )
 }
 
-/// Пройденное до этого места: приговор, если он уже читается. Собранное сообщение — вторым
-/// проходом и только при `Complete`.
-fn judged(stream: &[u8], seen: &Seen) -> Option<HelloNeed> {
+/// Пройденное до этого места: приговор, если он уже читается. Сообщение собирает `taken` — первые
+/// `n` его байт, и только при `Complete`.
+fn judged(seen: &Seen, taken: impl FnOnce(usize) -> Vec<u8>) -> Option<HelloNeed> {
     match (seen.head.first(), seen.declared()) {
         (Some(&kind), _) if kind != CLIENT_HELLO => Some(HelloNeed::NotHello),
         (_, Some(body)) if 4 + body > HELLO_MAX => Some(HelloNeed::Oversized { declared: body }),
-        (_, Some(body)) if seen.length >= 4 + body => {
-            let message: Vec<u8> = bodies(stream).flatten().copied().take(4 + body).collect();
-            Some(
-                recorded(&message)
-                    .map(HelloNeed::Complete)
-                    .unwrap_or(HelloNeed::Oversized { declared: body }),
-            )
-        }
+        (_, Some(body)) if seen.length >= 4 + body => Some(
+            recorded(&taken(4 + body))
+                .map(HelloNeed::Complete)
+                .unwrap_or(HelloNeed::Oversized { declared: body }),
+        ),
         (_, _) => None,
     }
+}
+
+/// Тот же суд над голым сообщением рукопожатия — у QUIC записей нет, `CRYPTO` склеен по сдвигам.
+/// Не обёрткой в запись: пустая склейка стала бы пустым фрагментом, а он — «не приветствие».
+pub fn message_need(message: &[u8]) -> HelloNeed {
+    let seen = Seen::default().grown(message);
+    judged(&seen, |n| message[..n].to_vec()).unwrap_or(HelloNeed::More {
+        at_least: seen.deficit().max(1),
+    })
 }
 
 /// Собрать `ClientHello` из начала потока клиента — по записям, пока сообщение не наберёт
@@ -531,7 +537,8 @@ pub fn hello_need(stream: &[u8]) -> HelloNeed {
             }),
             Fragment::Body { bytes, missing } => {
                 let seen = seen.grown(bytes);
-                match (judged(stream, &seen), missing) {
+                let taken = |n| bodies(stream).flatten().copied().take(n).collect();
+                match (judged(&seen, taken), missing) {
                     (Some(verdict), _) => Break(verdict),
                     (None, 0) => Continue(seen),
                     (None, _) => Break(HelloNeed::More {

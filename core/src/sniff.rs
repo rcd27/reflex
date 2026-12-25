@@ -74,6 +74,69 @@ pub enum Wire {
     Http,
 }
 
+impl Wire {
+    /// Все виды провода. Полноту сторожит исчерпывающий матч в законах (`core/tests/sniff_laws.rs`).
+    pub const ALL: [Wire; 5] = [Wire::Tls, Wire::Quic, Wire::Stun, Wire::Socks, Wire::Http];
+}
+
+/// Голова грамматики: сколько байт клиента ей нужно, чтобы назвать разговор, — дольше копилка не
+/// ждёт. Две ступени, как у Suricata и Zeek: вид узнаётся по первым байтам, а точную нужду говорит
+/// поле длины (`tls::hello_need`); здесь — верхняя граница для того, кто копирует (#389 nevod).
+/// Матч исчерпывающий: новый вид без объявленной головы не соберётся.
+pub const fn head(wire: Wire) -> usize {
+    match wire {
+        Wire::Tls => tls::HELLO_STREAM_MAX,
+        Wire::Socks => SOCKS_ASKED_MAX + tls::HELLO_STREAM_MAX,
+        Wire::Http => http_proxy::HEAD_MAX + tls::HELLO_STREAM_MAX,
+        Wire::Quic => DEPTH as usize * DATAGRAM_MAX,
+        Wire::Stun => DATAGRAM_MAX,
+    }
+}
+
+/// Бюджет копий — объединение голов, одно место правды для того, кто копирует (правило ядра).
+pub const HEAD: usize = largest(&Wire::ALL);
+
+const fn largest(wires: &[Wire]) -> usize {
+    match wires {
+        [] => 0,
+        [first, rest @ ..] => {
+            let (here, there) = (head(*first), largest(rest));
+            match here > there {
+                true => here,
+                false => there,
+            }
+        }
+    }
+}
+
+/// Датаграмма на пути Ethernet. Копия, снятая до нарезки GSO, — склейка нескольких, но в байтах та
+/// же сумма.
+const DATAGRAM_MAX: usize = 1500;
+
+/// Голова SOCKS5 до данных (RFC 1928 §3–4, RFC 1929): приветствие с методами, подпереговоры
+/// «имя/пароль» и запрос с доменом — каждое поле длины в байт на пределе.
+const SOCKS_ASKED_MAX: usize = (2 + 255) + (1 + 1 + 255 + 1 + 255) + (4 + 1 + 255 + 2);
+
+/// Сколько разговора сниф дослушал — знание о НАБЛЮДАТЕЛЕ, а не о разговоре: у `Heard` «голова не
+/// кончилась» и «ничего не пришло» — одно `Awaited`. Различие снято с соседей: Zeek ведёт историю
+/// соединения (`S1` без данных, `g` — дыра), Suricata — `STREAM_GAP`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Hearing {
+    /// Начала не видели: ни `SYN`, ни датаграммы.
+    Unopened,
+    /// Поток открыт, байтов клиента нет.
+    Opened,
+    /// Датаграммы шли, но ни одной головы в них не узнано; копилка открыта до глубины перестановки.
+    Unrecognised { datagrams: u32 },
+    /// Голова началась и не кончилась: `heard` байт подряд от начала, `held` скоплено всего (больше —
+    /// значит, за дырой).
+    Midway { heard: usize, held: usize },
+    /// Копилка закрыта, голова так и не сложилась: дыра, которую ничто не закроет, или глубина вышла.
+    Holed { heard: usize, held: usize },
+    /// Сниф сказал всё, что мог.
+    Settled,
+}
+
 /// Имя из приветствия и признак ECH рядом. При `Ech::Offered` имя МОЖЕТ быть внешним
 /// (`public_name` провайдера), а GREASE снаружи от настоящего ECH не отличить ([`tls::Ech`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,21 +181,11 @@ fn joined(known: Heard, said: Heard) -> Heard {
     }
 }
 
-/// Сколько клиентских датаграмм ждать имени у QUIC. Три, как `NAME_PATIENCE` движка
-/// (`reflex_engine::talk`): Chrome кладёт `ClientHello` в два `Initial`.
-const PATIENCE: u32 = 3;
-
 /// Сколько клиентских датаграмм сниф смотрит, прежде чем закрыть копилку. У UDP нет открытия: провод
-/// вправе переставить датаграммы, и `Initial` может прийти после пакета, который QUIC не узнаёт.
-/// Молчание, объявленное раньше этой глубины, остаётся поднимаемым (`Silent ⊑ Spoken`); закрыть
-/// копилку на первом же чужом пакете значило сделать итог зависящим от порядка прихода. Глубина
-/// перестановки UDP на пути — единицы позиций; шестнадцать берутся с запасом.
+/// вправе переставить датаграммы, и `Initial` может прийти после пакета, который QUIC не узнаёт;
+/// закрыть копилку на первом же чужом пакете значило сделать итог зависящим от порядка прихода.
+/// Глубина перестановки UDP на пути — единицы позиций; шестнадцать берутся с запасом.
 const DEPTH: u32 = 16;
-
-/// Потолок копимых кусков `CRYPTO` QUIC: приветствие не длиннее одной TLS-записи (2^14 + 5). Дыра,
-/// не закрытая до потолка, значит, что недостающего куска мы не увидим, — разговор молчит об имени.
-/// Поток TCP ждёт до головы своей грамматики ([`waiting`]).
-const RECORD_MAX: usize = (1 << 14) + 5;
 
 /// Что копится, пока разговор не назвался. Режимы с разными данными, не `Option`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +199,11 @@ enum Gathered {
     Datagrams {
         crypto: Vec<(u64, Vec<u8>)>,
         seen: u32,
+    },
+    /// Копилка закрыта без головы — за пределом, где недостающего уже не будет.
+    Holed {
+        heard: usize,
+        held: usize,
     },
     /// Сниф сказал всё, что мог: дальше идут данные, а не голова.
     Settled,
@@ -168,6 +226,32 @@ impl Sniff {
 
     pub fn heard(&self) -> &Heard {
         &self.heard
+    }
+
+    /// Сколько разговора дослушано — «не дослушали» отдельно от «молчит».
+    pub fn hearing(&self) -> Hearing {
+        match &self.gathered {
+            Gathered::Fresh => Hearing::Unopened,
+            Gathered::Stream { pieces, .. } => match pieces.is_empty() {
+                true => Hearing::Opened,
+                false => Hearing::Midway {
+                    heard: by_offset(pieces).len(),
+                    held: stored(pieces),
+                },
+            },
+            Gathered::Datagrams { crypto, seen } => match crypto.is_empty() {
+                true => Hearing::Unrecognised { datagrams: *seen },
+                false => Hearing::Midway {
+                    heard: by_offset(crypto).len(),
+                    held: stored(crypto),
+                },
+            },
+            Gathered::Holed { heard, held } => Hearing::Holed {
+                heard: *heard,
+                held: *held,
+            },
+            Gathered::Settled => Hearing::Settled,
+        }
     }
 }
 
@@ -205,7 +289,7 @@ impl Mealy for Sniff {
 /// Голова в копилку и что из копилки уже читается.
 fn gather(gathered: Gathered, head: Head) -> (Gathered, Heard) {
     match (gathered, head) {
-        (Gathered::Settled, _) => (Gathered::Settled, unheard()),
+        (closed @ (Gathered::Settled | Gathered::Holed { .. }), _) => (closed, unheard()),
         (Gathered::Fresh, Head::Opened { seq }) => stream(seq.wrapping_add(1), Vec::new()),
         // Сегмент без виденного начала: о голове не сказано ничего, и это слепота, а не молчание
         // разговора, — знание остаётся ⊥.
@@ -258,19 +342,21 @@ fn tls_stream(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathere
             hello(&record, Disclosed::Spoken(Wire::Tls)),
         ),
         HelloNeed::NotHello | HelloNeed::Oversized { .. } => (Gathered::Settled, silent()),
-        HelloNeed::More { .. } => waiting(start, pieces, tls::HELLO_STREAM_MAX),
+        HelloNeed::More { .. } => waiting(start, pieces, Wire::Tls),
     }
 }
 
-/// Голова SOCKS5 до данных (RFC 1928 §3–4, RFC 1929): приветствие с методами, подпереговоры
-/// «имя/пароль» и запрос с доменом — каждое поле длины в байт на пределе.
-const SOCKS_ASKED_MAX: usize = (2 + 255) + (1 + 1 + 255 + 1 + 255) + (4 + 1 + 255 + 2);
-
-/// Ждать продолжения либо, за головой грамматики, замолчать: копилка больше головы значит дыру,
-/// которую не закроет ничто, — недостающего куска мы не увидим.
-fn waiting(start: u32, pieces: Vec<(u64, Vec<u8>)>, head: usize) -> (Gathered, Heard) {
-    match stored(&pieces) > head {
-        true => (Gathered::Settled, silent()),
+/// Ждать продолжения либо, за головой грамматики, закрыть копилку: скоплено больше головы, а голова
+/// не сложилась — значит, дыра, которую не закроет ничто, и недостающего куска мы не увидим.
+fn waiting(start: u32, pieces: Vec<(u64, Vec<u8>)>, wire: Wire) -> (Gathered, Heard) {
+    match stored(&pieces) > head(wire) {
+        true => (
+            Gathered::Holed {
+                heard: by_offset(&pieces).len(),
+                held: stored(&pieces),
+            },
+            silent(),
+        ),
         false => (Gathered::Stream { start, pieces }, unheard()),
     }
 }
@@ -354,7 +440,7 @@ fn request(glued: &[u8], at: usize) -> Asked {
 fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
     let proxied = Disclosed::Spoken(Wire::Socks);
     match asked(glued) {
-        Asked::More => waiting(start, pieces, SOCKS_ASKED_MAX + tls::HELLO_STREAM_MAX),
+        Asked::More => waiting(start, pieces, Wire::Socks),
         Asked::Broken => (Gathered::Settled, silent()),
         Asked::Other => (
             Gathered::Settled,
@@ -363,14 +449,9 @@ fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, He
                 host: Disclosed::Silent,
             },
         ),
-        Asked::Connect { domain, end } => tunneled(
-            start,
-            pieces,
-            &glued[end..],
-            domain,
-            Wire::Socks,
-            SOCKS_ASKED_MAX,
-        ),
+        Asked::Connect { domain, end } => {
+            tunneled(start, pieces, &glued[end..], domain, Wire::Socks)
+        }
     }
 }
 
@@ -379,18 +460,11 @@ fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, He
 fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
     let domain = |host: String| (host.parse::<std::net::IpAddr>().is_err()).then_some(host);
     match http_proxy::asked(glued) {
-        http_proxy::Asked::More => {
-            waiting(start, pieces, http_proxy::HEAD_MAX + tls::HELLO_STREAM_MAX)
-        }
+        http_proxy::Asked::More => waiting(start, pieces, Wire::Http),
         http_proxy::Asked::NotHttp => tls_stream(start, pieces, glued),
-        http_proxy::Asked::Connect { host, end } => tunneled(
-            start,
-            pieces,
-            &glued[end..],
-            domain(host),
-            Wire::Http,
-            http_proxy::HEAD_MAX,
-        ),
+        http_proxy::Asked::Connect { host, end } => {
+            tunneled(start, pieces, &glued[end..], domain(host), Wire::Http)
+        }
         http_proxy::Asked::Resource { host } => (
             Gathered::Settled,
             Heard {
@@ -412,14 +486,13 @@ fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Hea
 /// Туннель прокси (`CONNECT` SOCKS5 или HTTP): имя — адресат, а если адресат — адрес, SNI
 /// приветствия следом; ECH — из приветствия. Знание выдаётся, когда судимо приветствие: имя и
 /// признак рядом с ним — одно слово, и выдать имя раньше значило бы потом спорить с собой о
-/// признаке. `asked` — голова запроса прокси перед туннелем.
+/// признаке.
 fn tunneled(
     start: u32,
     pieces: Vec<(u64, Vec<u8>)>,
     inner: &[u8],
     domain: Option<String>,
     wire: Wire,
-    asked: usize,
 ) -> (Gathered, Heard) {
     let proxied = Disclosed::Spoken(wire);
     let named = |sni: Option<String>, ech: Ech| {
@@ -450,7 +523,7 @@ fn tunneled(
                 host: named(None, Ech::Absent),
             },
         ),
-        HelloNeed::More { .. } => waiting(start, pieces, asked + tls::HELLO_STREAM_MAX),
+        HelloNeed::More { .. } => waiting(start, pieces, wire),
     }
 }
 
@@ -487,34 +560,51 @@ fn datagrams(crypto: Vec<(u64, Vec<u8>)>, seen: u32, datagram: &[u8]) -> (Gather
                 host: Disclosed::Silent,
             },
         ),
-        // Ни STUN, ни `Initial` пока не было — молчит, но копилка открыта до глубины.
-        (false, true) => (gathering(crypto, seen), silent()),
+        // Ни STUN, ни `Initial` пока не было: вид — не наш, пока не доказано обратное, а имя не
+        // сказано, пока копилка открыта, — `Initial` вправе прийти позже.
+        (false, true) => match closed(&crypto, seen) {
+            true => (Gathered::Settled, silent()),
+            false => (
+                Gathered::Datagrams { crypto, seen },
+                Heard {
+                    wire: Disclosed::Silent,
+                    host: Disclosed::Awaited,
+                },
+            ),
+        },
         (false, false) => initials(crypto, seen),
     }
 }
 
-/// Копить дальше или закрыть: глубина либо потолок записи.
-fn gathering(crypto: Vec<(u64, Vec<u8>)>, seen: u32) -> Gathered {
-    match seen >= DEPTH || stored(&crypto) > RECORD_MAX {
-        true => Gathered::Settled,
-        false => Gathered::Datagrams { crypto, seen },
-    }
+/// Копилка датаграмм закрыта: глубина перестановки вышла либо скоплено больше приветствия.
+fn closed(crypto: &[(u64, Vec<u8>)], seen: u32) -> bool {
+    seen >= DEPTH || stored(crypto) > tls::HELLO_MAX
 }
 
-/// QUIC узнан по расшифрованному `Initial`; имя ждёт, пока куски `CRYPTO` не сложатся. Терпение
-/// объявляет `Silent`, но копить не перестаёт: кусок, пришедший позже (повтор, перестановка), обязан
-/// поднять знание.
+/// QUIC узнан по расшифрованному `Initial`; имя ждёт, пока склейка `CRYPTO` не наберёт длины
+/// приветствия, объявленной его заголовком, — не числа датаграмм: Chrome с ML-KEM кладёт
+/// приветствие в несколько `Initial`, Chaos Protection тасует фреймы.
 fn initials(crypto: Vec<(u64, Vec<u8>)>, seen: u32) -> (Gathered, Heard) {
     let quic = Disclosed::Spoken(Wire::Quic);
-    match quic::hello_of(&crypto).filter(|record| tls::sni(record).is_some()) {
-        Some(record) => (Gathered::Settled, hello(&record, quic)),
-        None => {
-            let host = match seen >= PATIENCE {
-                true => Disclosed::Silent,
-                false => Disclosed::Awaited,
-            };
-            (gathering(crypto, seen), Heard { wire: quic, host })
+    let unnamed = |host| Heard { wire: quic, host };
+    match tls::message_need(&by_offset(&crypto)) {
+        HelloNeed::Complete(record) => (Gathered::Settled, hello(&record, quic)),
+        HelloNeed::NotHello | HelloNeed::Oversized { .. } => {
+            (Gathered::Settled, unnamed(Disclosed::Silent))
         }
+        HelloNeed::More { .. } => match closed(&crypto, seen) {
+            true => (
+                Gathered::Holed {
+                    heard: by_offset(&crypto).len(),
+                    held: stored(&crypto),
+                },
+                unnamed(Disclosed::Silent),
+            ),
+            false => (
+                Gathered::Datagrams { crypto, seen },
+                unnamed(Disclosed::Awaited),
+            ),
+        },
     }
 }
 

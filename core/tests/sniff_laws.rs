@@ -14,7 +14,7 @@ use reflex_core::detector::DetectorEvent;
 use reflex_core::disclosure::Disclosed;
 use reflex_core::mealy::Mealy;
 use reflex_core::pcap;
-use reflex_core::sniff::{Head, Heard, Sniff};
+use reflex_core::sniff::{head, Head, Heard, Hearing, Sniff, Wire, HEAD};
 use reflex_core::splice::by_offset;
 use reflex_core::tls;
 use reflex_core::types::{IpProtocol, Ipv4Packet, TcpSegment, UdpDatagram};
@@ -408,4 +408,206 @@ fn the_splice_does_not_depend_on_arrival() {
             .collect();
         assert_eq!(by_offset(&reordered), stream);
     });
+}
+
+/// Машина после каждого шага — для законов слышимости, которых по одному `Heard` не видно.
+fn machines(heads: &[Head]) -> Vec<Sniff> {
+    let at = Instant::now();
+    heads
+        .iter()
+        .scan(Sniff::new(), |sniff, head| {
+            let (next, _, ()) = sniff.clone().step(DetectorEvent::Packet {
+                input: head.clone(),
+                at,
+            });
+            *sniff = next;
+            Some(sniff.clone())
+        })
+        .collect()
+}
+
+fn carried(head: &Head) -> usize {
+    match head {
+        Head::Opened { .. } => 0,
+        Head::Stream { bytes, .. } | Head::Datagram(bytes) => bytes.len(),
+    }
+}
+
+/// Ступень слышимости: открытие ниже середины, середина ниже исхода. «Не узнано» у UDP стоит рядом
+/// с открытием: датаграммы шли, головы в них пока нет.
+fn level(hearing: &Hearing) -> u8 {
+    match hearing {
+        Hearing::Unopened => 0,
+        Hearing::Opened | Hearing::Unrecognised { .. } => 1,
+        Hearing::Midway { .. } => 2,
+        Hearing::Holed { .. } | Hearing::Settled => 3,
+    }
+}
+
+/// Перечень видов провода полон: матч исчерпывающий, и новый вид без места в `Wire::ALL` не
+/// соберётся — голова у него не объявится молча.
+#[test]
+fn every_wire_is_listed() {
+    let place = |wire: Wire| match wire {
+        Wire::Tls => 0,
+        Wire::Quic => 1,
+        Wire::Stun => 2,
+        Wire::Socks => 3,
+        Wire::Http => 4,
+    };
+    Wire::ALL
+        .iter()
+        .enumerate()
+        .for_each(|(at, wire)| assert_eq!(place(*wire), at, "{wire:?}"));
+    assert_eq!(Wire::ALL.len(), 5);
+}
+
+/// Бюджет — объединение голов: не меньше каждой и равен наибольшей.
+#[test]
+fn the_budget_is_the_union_of_heads() {
+    assert!(Wire::ALL.iter().all(|wire| head(*wire) <= HEAD));
+    assert!(Wire::ALL.iter().any(|wire| head(*wire) == HEAD));
+}
+
+/// ЗАКОН 4: голова — конечный префикс. Каждый провод досказан, и байт клиента до исхода пришло не
+/// больше головы его вида — при любом порядке прихода. Это условие жизни #389 nevod: будь у
+/// грамматики голова длиннее объявленной, бюджет копий её бы не вместил.
+#[test]
+fn every_head_fits_its_grammar() {
+    wires().into_iter().for_each(|(name, heads)| {
+        std::iter::once(heads.clone())
+            .chain(shuffles(&heads))
+            .enumerate()
+            .for_each(|(n, order)| {
+                let steps = machines(&order);
+                let settled = steps
+                    .iter()
+                    .position(|sniff| sniff.hearing() == Hearing::Settled);
+                let wire = match steps.last().map(|sniff| sniff.heard().wire) {
+                    Some(Disclosed::Spoken(wire)) => wire,
+                    other => panic!("{name}/{n}: вид провода не назван — {other:?}"),
+                };
+                match settled {
+                    Some(at) => {
+                        let taken: usize = order[..=at].iter().map(carried).sum();
+                        assert!(
+                            taken <= head(wire),
+                            "{name}/{n}: до исхода {taken} байт, голова {wire:?} — {}",
+                            head(wire)
+                        );
+                    }
+                    None => panic!(
+                        "{name}/{n}: не досказан — {:?}",
+                        steps.last().map(Sniff::hearing)
+                    ),
+                }
+            })
+    });
+}
+
+/// ЗАКОН 5: середина — не молчание. Пока голова не кончилась, имя не сказано (`Awaited`), а не
+/// «молчит» (`Silent`): иначе слепота наблюдателя читалась бы как молчание разговора. При любом
+/// порядке прихода.
+#[test]
+fn midway_is_not_silence() {
+    wires().into_iter().for_each(|(name, heads)| {
+        std::iter::once(heads.clone())
+            .chain(shuffles(&heads))
+            .enumerate()
+            .for_each(|(n, order)| {
+                machines(&order)
+                    .iter()
+                    .for_each(|sniff| match sniff.hearing() {
+                        Hearing::Opened | Hearing::Midway { .. } => assert_eq!(
+                            sniff.heard().host,
+                            Disclosed::Awaited,
+                            "{name}/{n}: {:?} при имени {:?}",
+                            sniff.hearing(),
+                            sniff.heard().host
+                        ),
+                        Hearing::Unopened
+                        | Hearing::Unrecognised { .. }
+                        | Hearing::Holed { .. }
+                        | Hearing::Settled => (),
+                    })
+            })
+    });
+}
+
+/// ЗАКОН 6: слышимость не убывает — ни ступень, ни услышанное подряд, ни скопленное.
+#[test]
+fn hearing_never_decreases() {
+    let amounts = |hearing: &Hearing| match hearing {
+        Hearing::Midway { heard, held } | Hearing::Holed { heard, held } => (*heard, *held),
+        Hearing::Unopened | Hearing::Opened | Hearing::Unrecognised { .. } | Hearing::Settled => {
+            (0, 0)
+        }
+    };
+    wires().into_iter().for_each(|(name, heads)| {
+        std::iter::once(heads.clone())
+            .chain(shuffles(&heads))
+            .enumerate()
+            .for_each(|(n, order)| {
+                let steps: Vec<Hearing> = machines(&order).iter().map(Sniff::hearing).collect();
+                steps.windows(2).for_each(|pair| {
+                    let (before, after) = (&pair[0], &pair[1]);
+                    let grew = match level(before).cmp(&level(after)) {
+                        std::cmp::Ordering::Less => true,
+                        std::cmp::Ordering::Greater => false,
+                        std::cmp::Ordering::Equal => {
+                            let (a, b) = (amounts(before), amounts(after));
+                            a.0 <= b.0 && a.1 <= b.1
+                        }
+                    };
+                    assert!(grew, "{name}/{n}: {before:?} → {after:?}");
+                })
+            })
+    });
+}
+
+/// Рукопожатие без данных — «открыт», а не середина: так выглядят упреждающие соединения Firefox
+/// (#389 nevod, 168 штук к Fastly tcp/80). Датаграмма, в которой головы нет (запрос DNS), — «не
+/// узнано», и имя у неё не сказано, пока копилка открыта.
+#[test]
+fn an_opening_without_bytes_and_a_strange_datagram_are_named_as_such() {
+    let opened = machines(&[Head::Opened { seq: 7 }, Head::Opened { seq: 7 }]);
+    assert_eq!(opened.last().map(Sniff::hearing), Some(Hearing::Opened));
+    let dns = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+    let strange = machines(&[Head::Datagram(dns)]);
+    let last = strange
+        .last()
+        .map(|s| (s.hearing(), s.heard().host.clone()));
+    assert_eq!(
+        last,
+        Some((Hearing::Unrecognised { datagrams: 1 }, Disclosed::Awaited))
+    );
+}
+
+/// Дыра в голове, которую не закроет ничто, — отдельный исход: копилка закрыта, услышанное подряд
+/// меньше скопленного. Здесь недостаёт первого сегмента приветствия, а остальное пришло с запасом.
+#[test]
+fn a_hole_that_never_fills_is_holed_not_silent_knowledge() {
+    let hello = padded(&tls::build_client_hello("example.org"), 3000);
+    let stream = framed(&message(&hello), 1);
+    let heads: Vec<Head> = std::iter::once(Head::Opened { seq: 99 })
+        .chain((1..=200).map(|n| {
+            Head::Stream {
+                seq: 100 + (n * 500) as u32,
+                bytes: stream
+                    .iter()
+                    .cycle()
+                    .skip(n * 500)
+                    .take(500)
+                    .copied()
+                    .collect(),
+            }
+        }))
+        .collect();
+    match machines(&heads).last().map(Sniff::hearing) {
+        Some(Hearing::Holed { heard, held }) => {
+            assert_eq!(heard, 0);
+            assert!(held > head(Wire::Tls), "{held}");
+        }
+        other => panic!("ждали дыру: {other:?}"),
+    }
 }

@@ -321,13 +321,6 @@ pub fn sni_of(pieces: &[(u64, Vec<u8>)]) -> Option<String> {
     extract_from_handshake(&assemble(pieces.to_vec()))
 }
 
-/// Склеенное рукопожатие как TLS-запись — то, что ест разбор `reflex_core::tls`. Открыто, потому что
-/// имя не единственное, что читается из приветствия: признак ECH лежит там же, и второй вход в
-/// склейку был бы второй правдой о ней.
-pub fn hello_of(pieces: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
-    recorded(&assemble(pieces.to_vec()))
-}
-
 /// Достать имя из голого рукопожатия.
 fn extract_from_handshake(handshake: &[u8]) -> Option<String> {
     recorded(handshake).and_then(|record| crate::tls::extract_sni(&record))
