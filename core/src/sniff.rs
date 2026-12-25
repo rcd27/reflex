@@ -15,7 +15,7 @@ use crate::detector::{DetectorEvent, Ended};
 use crate::disclosure::{joined_with, Disclosed};
 use crate::mealy::Mealy;
 use crate::splice::by_offset;
-use crate::tls::{self, Ech, RecordNeed};
+use crate::tls::{self, Ech, HelloNeed};
 use crate::types::{TcpFlags, TcpSegment};
 use crate::word::{Conversation, Word};
 use crate::{http_proxy, quic, socks5, stun};
@@ -129,8 +129,9 @@ const PATIENCE: u32 = 3;
 /// перестановки UDP на пути — единицы позиций; шестнадцать берутся с запасом.
 const DEPTH: u32 = 16;
 
-/// Потолок копимого потока: приветствие не длиннее одной TLS-записи (2^14 + 5). Дыра, не закрытая
-/// до потолка, значит, что недостающего куска мы не увидим, — разговор молчит об имени.
+/// Потолок копимых кусков `CRYPTO` QUIC: приветствие не длиннее одной TLS-записи (2^14 + 5). Дыра,
+/// не закрытая до потолка, значит, что недостающего куска мы не увидим, — разговор молчит об имени.
+/// Поток TCP ждёт до головы своей грамматики ([`waiting`]).
 const RECORD_MAX: usize = (1 << 14) + 5;
 
 /// Что копится, пока разговор не назвался. Режимы с разными данными, не `Option`.
@@ -251,16 +252,24 @@ fn stream(start: u32, pieces: Vec<(u64, Vec<u8>)>) -> (Gathered, Heard) {
 }
 
 fn tls_stream(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
-    match tls::record_need(glued) {
-        RecordNeed::Complete => (Gathered::Settled, hello(glued, client_hello(glued))),
-        RecordNeed::NotTls => (Gathered::Settled, silent()),
-        RecordNeed::More { .. } => waiting(start, pieces),
+    match tls::hello_need(glued) {
+        HelloNeed::Complete(record) => (
+            Gathered::Settled,
+            hello(&record, Disclosed::Spoken(Wire::Tls)),
+        ),
+        HelloNeed::NotHello | HelloNeed::Oversized { .. } => (Gathered::Settled, silent()),
+        HelloNeed::More { .. } => waiting(start, pieces, tls::HELLO_STREAM_MAX),
     }
 }
 
-/// Ждать продолжения либо, за потолком записи, замолчать: недостающего куска мы не увидим.
-fn waiting(start: u32, pieces: Vec<(u64, Vec<u8>)>) -> (Gathered, Heard) {
-    match stored(&pieces) > RECORD_MAX {
+/// Голова SOCKS5 до данных (RFC 1928 §3–4, RFC 1929): приветствие с методами, подпереговоры
+/// «имя/пароль» и запрос с доменом — каждое поле длины в байт на пределе.
+const SOCKS_ASKED_MAX: usize = (2 + 255) + (1 + 1 + 255 + 1 + 255) + (4 + 1 + 255 + 2);
+
+/// Ждать продолжения либо, за головой грамматики, замолчать: копилка больше головы значит дыру,
+/// которую не закроет ничто, — недостающего куска мы не увидим.
+fn waiting(start: u32, pieces: Vec<(u64, Vec<u8>)>, head: usize) -> (Gathered, Heard) {
+    match stored(&pieces) > head {
         true => (Gathered::Settled, silent()),
         false => (Gathered::Stream { start, pieces }, unheard()),
     }
@@ -345,7 +354,7 @@ fn request(glued: &[u8], at: usize) -> Asked {
 fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
     let proxied = Disclosed::Spoken(Wire::Socks);
     match asked(glued) {
-        Asked::More => waiting(start, pieces),
+        Asked::More => waiting(start, pieces, SOCKS_ASKED_MAX + tls::HELLO_STREAM_MAX),
         Asked::Broken => (Gathered::Settled, silent()),
         Asked::Other => (
             Gathered::Settled,
@@ -354,9 +363,14 @@ fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, He
                 host: Disclosed::Silent,
             },
         ),
-        Asked::Connect { domain, end } => {
-            tunneled(start, pieces, &glued[end..], domain, Wire::Socks)
-        }
+        Asked::Connect { domain, end } => tunneled(
+            start,
+            pieces,
+            &glued[end..],
+            domain,
+            Wire::Socks,
+            SOCKS_ASKED_MAX,
+        ),
     }
 }
 
@@ -365,11 +379,18 @@ fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, He
 fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
     let domain = |host: String| (host.parse::<std::net::IpAddr>().is_err()).then_some(host);
     match http_proxy::asked(glued) {
-        http_proxy::Asked::More => waiting(start, pieces),
-        http_proxy::Asked::NotHttp => tls_stream(start, pieces, glued),
-        http_proxy::Asked::Connect { host, end } => {
-            tunneled(start, pieces, &glued[end..], domain(host), Wire::Http)
+        http_proxy::Asked::More => {
+            waiting(start, pieces, http_proxy::HEAD_MAX + tls::HELLO_STREAM_MAX)
         }
+        http_proxy::Asked::NotHttp => tls_stream(start, pieces, glued),
+        http_proxy::Asked::Connect { host, end } => tunneled(
+            start,
+            pieces,
+            &glued[end..],
+            domain(host),
+            Wire::Http,
+            http_proxy::HEAD_MAX,
+        ),
         http_proxy::Asked::Resource { host } => (
             Gathered::Settled,
             Heard {
@@ -391,13 +412,14 @@ fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Hea
 /// Туннель прокси (`CONNECT` SOCKS5 или HTTP): имя — адресат, а если адресат — адрес, SNI
 /// приветствия следом; ECH — из приветствия. Знание выдаётся, когда судимо приветствие: имя и
 /// признак рядом с ним — одно слово, и выдать имя раньше значило бы потом спорить с собой о
-/// признаке.
+/// признаке. `asked` — голова запроса прокси перед туннелем.
 fn tunneled(
     start: u32,
     pieces: Vec<(u64, Vec<u8>)>,
     inner: &[u8],
     domain: Option<String>,
     wire: Wire,
+    asked: usize,
 ) -> (Gathered, Heard) {
     let proxied = Disclosed::Spoken(wire);
     let named = |sni: Option<String>, ech: Ech| {
@@ -412,37 +434,28 @@ fn tunneled(
             })
             .unwrap_or(Disclosed::Silent)
     };
-    match tls::record_need(inner) {
-        RecordNeed::Complete => (
+    match tls::hello_need(inner) {
+        HelloNeed::Complete(record) => (
             Gathered::Settled,
             Heard {
                 wire: proxied,
-                host: named(tls::sni(inner).map(|sni| sni.name), tls::ech(inner)),
+                host: named(tls::sni(&record).map(|sni| sni.name), tls::ech(&record)),
             },
         ),
-        // Данные пошли и это не TLS: приветствия не будет, ECH не предложен.
-        RecordNeed::NotTls => (
+        // Данные пошли и это не приветствие: его не будет, ECH не предложен.
+        HelloNeed::NotHello | HelloNeed::Oversized { .. } => (
             Gathered::Settled,
             Heard {
                 wire: proxied,
                 host: named(None, Ech::Absent),
             },
         ),
-        RecordNeed::More { .. } => waiting(start, pieces),
+        HelloNeed::More { .. } => waiting(start, pieces, asked + tls::HELLO_STREAM_MAX),
     }
 }
 
 fn stored(pieces: &[(u64, Vec<u8>)]) -> usize {
     pieces.iter().map(|(_, bytes)| bytes.len()).sum()
-}
-
-/// Запись прочитана целиком — TLS ли это вообще. Рукопожатие, но не `ClientHello`, о виде
-/// провода не говорит ничего.
-fn client_hello(record: &[u8]) -> Disclosed<Wire> {
-    match tls::is_client_hello(record) {
-        true => Disclosed::Spoken(Wire::Tls),
-        false => Disclosed::Silent,
-    }
 }
 
 /// Имя и ECH из приветствия, вид провода — от зовущего (у QUIC он известен до приветствия).

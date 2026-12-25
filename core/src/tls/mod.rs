@@ -363,3 +363,189 @@ pub fn record_need(data: &[u8]) -> RecordNeed {
         Some(_) => RecordNeed::NotTls,
     }
 }
+
+/// Потолок сообщения `ClientHello` (тип, длина, тело). Заголовок рукопожатия разрешает 2^24, но
+/// приветствие длиннее одной записи в поле не встречается: Chrome с ML-KEM и добивкой — 2 КБ.
+/// Длиннее — отдельный исход, а не ожидание.
+pub const HELLO_MAX: usize = 1 << 14;
+
+/// Худший поток под приветствием длины не больше [`HELLO_MAX`]: по байту сообщения в записи, и у
+/// каждой записи заголовок в 5 байт. Конечен, потому что пустые фрагменты запрещены (§5.1).
+pub const HELLO_STREAM_MAX: usize = (5 + 1) * HELLO_MAX;
+
+const HANDSHAKE: u8 = 0x16;
+const CLIENT_HELLO: u8 = 0x01;
+
+/// Чего не хватает, чтобы увидеть `ClientHello` целиком. Сообщение рукопожатия MAY быть разбито
+/// на несколько записей подряд (RFC 8446 §5.1), и это штатный приём обхода — `--tlsrec` у zapret,
+/// нарезка по записям против GFW. [`RecordNeed`] судит первую запись и на такой нарезке кончается
+/// раньше имени; здесь судится сообщение, как у Suricata (`hs_buffer` до `message_length`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelloNeed {
+    /// Приветствие собрано и завёрнуто в одну запись — ту, что едят [`sni`] и [`ech`].
+    Complete(Vec<u8>),
+    /// Не хватает не меньше `at_least` байт потока.
+    More { at_least: usize },
+    /// Не приветствие, и ждать нечего: поток начат не рукопожатием, сообщение другого типа, посреди
+    /// сообщения запись другого типа либо пустой фрагмент (оба запрещены §5.1).
+    NotHello,
+    /// Заголовок рукопожатия объявил тело длиннее [`HELLO_MAX`].
+    Oversized { declared: usize },
+}
+
+/// Очередная запись потока — с точки зрения сборщика сообщения.
+enum Fragment<'a> {
+    /// Поток кончился на границе записи.
+    End,
+    /// Заголовок записи дочитан не весь.
+    Header { missing: usize },
+    /// Тело записи рукопожатия; у недочитанной — `missing` байт впереди.
+    Body { bytes: &'a [u8], missing: usize },
+    /// Запись не рукопожатия либо пустой фрагмент.
+    Foreign,
+}
+
+/// Запись в начале `rest` и остаток потока за ней, если запись дочитана.
+fn fragment(rest: &[u8]) -> (Fragment<'_>, Option<&[u8]>) {
+    match (rest.first(), rest.get(3..5)) {
+        (None, _) => (Fragment::End, None),
+        (Some(&HANDSHAKE), None) => (
+            Fragment::Header {
+                missing: 5 - rest.len(),
+            },
+            None,
+        ),
+        (Some(&HANDSHAKE), Some(length)) => {
+            let end = 5 + usize::from(u16::from_be_bytes([length[0], length[1]]));
+            match (end == 5, rest.get(5..end)) {
+                (true, _) => (Fragment::Foreign, None),
+                (false, Some(bytes)) => (Fragment::Body { bytes, missing: 0 }, rest.get(end..)),
+                (false, None) => (
+                    Fragment::Body {
+                        bytes: &rest[5..],
+                        missing: end - rest.len(),
+                    },
+                    None,
+                ),
+            }
+        }
+        (Some(_), _) => (Fragment::Foreign, None),
+    }
+}
+
+/// Пройденная часть сообщения: сколько байт и первые четыре из них — тип и длина рукопожатия.
+/// Байты целиком не копятся: на записях по байту копия на каждом фрагменте была бы квадратом.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct Seen {
+    length: usize,
+    head: Vec<u8>,
+}
+
+impl Seen {
+    fn grown(self, bytes: &[u8]) -> Seen {
+        let head = self
+            .head
+            .iter()
+            .chain(bytes.iter().take(4 - self.head.len()))
+            .copied()
+            .collect();
+        Seen {
+            length: self.length + bytes.len(),
+            head,
+        }
+    }
+
+    /// Длина тела, объявленная заголовком рукопожатия, когда он пройден.
+    fn declared(&self) -> Option<usize> {
+        self.head
+            .get(1..4)
+            .map(|length| u32::from_be_bytes([0, length[0], length[1], length[2]]) as usize)
+    }
+
+    /// Сколько байт сообщения ещё не пришло: до заголовка — до него, после — до конца тела.
+    fn deficit(&self) -> usize {
+        match self.declared() {
+            None => 4 - self.head.len(),
+            Some(body) => (4 + body).saturating_sub(self.length),
+        }
+    }
+}
+
+/// Тела записей рукопожатия подряд, с начала потока.
+fn bodies(stream: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::successors(Some(fragment(stream)), |(_, rest)| rest.map(fragment)).map_while(
+        |(piece, _)| match piece {
+            Fragment::Body { bytes, .. } => Some(bytes),
+            Fragment::End | Fragment::Header { .. } | Fragment::Foreign => None,
+        },
+    )
+}
+
+/// Голое рукопожатие в заголовке записи. Разбор здесь ([`sni`], [`ech`]) ждёт запись, а голым
+/// рукопожатие бывает дважды: в QUIC записей нет вовсе, а в TCP сообщение, собранное из нескольких
+/// записей, своей записи не имеет. Оборачиваем, а не пишем второй разбор: он был бы ВТОРОЙ правдой
+/// о том, что такое `ClientHello`.
+pub(crate) fn recorded(handshake: &[u8]) -> Option<Vec<u8>> {
+    let length = u16::try_from(handshake.len()).ok()?;
+    Some(
+        [HANDSHAKE, 0x03, 0x01]
+            .iter()
+            .copied()
+            .chain(length.to_be_bytes())
+            .chain(handshake.iter().copied())
+            .collect(),
+    )
+}
+
+/// Пройденное до этого места: приговор, если он уже читается. Собранное сообщение — вторым
+/// проходом и только при `Complete`.
+fn judged(stream: &[u8], seen: &Seen) -> Option<HelloNeed> {
+    match (seen.head.first(), seen.declared()) {
+        (Some(&kind), _) if kind != CLIENT_HELLO => Some(HelloNeed::NotHello),
+        (_, Some(body)) if 4 + body > HELLO_MAX => Some(HelloNeed::Oversized { declared: body }),
+        (_, Some(body)) if seen.length >= 4 + body => {
+            let message: Vec<u8> = bodies(stream).flatten().copied().take(4 + body).collect();
+            Some(
+                recorded(&message)
+                    .map(HelloNeed::Complete)
+                    .unwrap_or(HelloNeed::Oversized { declared: body }),
+            )
+        }
+        (_, _) => None,
+    }
+}
+
+/// Собрать `ClientHello` из начала потока клиента — по записям, пока сообщение не наберёт
+/// объявленной длины.
+pub fn hello_need(stream: &[u8]) -> HelloNeed {
+    use std::ops::ControlFlow::{Break, Continue};
+    let gathered = std::iter::successors(Some(fragment(stream)), |(_, rest)| rest.map(fragment))
+        .map(|(piece, _)| piece)
+        .try_fold(Seen::default(), |seen, piece| match piece {
+            Fragment::Foreign => Break(HelloNeed::NotHello),
+            Fragment::End => Break(HelloNeed::More {
+                at_least: 5 + seen.deficit().max(1),
+            }),
+            Fragment::Header { missing } => Break(HelloNeed::More {
+                at_least: missing + seen.deficit().max(1),
+            }),
+            Fragment::Body { bytes, missing } => {
+                let seen = seen.grown(bytes);
+                match (judged(stream, &seen), missing) {
+                    (Some(verdict), _) => Break(verdict),
+                    (None, 0) => Continue(seen),
+                    (None, _) => Break(HelloNeed::More {
+                        at_least: seen.deficit().max(1),
+                    }),
+                }
+            }
+        });
+    match gathered {
+        Break(need) => need,
+        // Поток без конца не бывает: последний кусок всегда `End`, `Header`, `Foreign` либо
+        // недочитанное тело. Ветвь нужна тотальности и отвечает тем же, что `End`.
+        Continue(seen) => HelloNeed::More {
+            at_least: 5 + seen.deficit().max(1),
+        },
+    }
+}

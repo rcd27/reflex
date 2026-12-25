@@ -7,6 +7,9 @@
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
+mod common;
+
+use common::{framed, message, padded};
 use reflex_core::detector::DetectorEvent;
 use reflex_core::disclosure::Disclosed;
 use reflex_core::mealy::Mealy;
@@ -208,6 +211,53 @@ fn http_split() -> Vec<Head> {
         .collect()
 }
 
+/// Поток после `SYN` с номером `syn`, нарезанный на сегменты по `width` байт.
+fn segmented(syn: u32, stream: &[u8], width: usize) -> Vec<Head> {
+    std::iter::once(Head::Opened { seq: syn })
+        .chain(
+            stream
+                .chunks(width)
+                .enumerate()
+                .map(|(n, chunk)| Head::Stream {
+                    seq: syn + 1 + (n * width) as u32,
+                    bytes: chunk.to_vec(),
+                }),
+        )
+        .collect()
+}
+
+/// Приветствие по байту в записи (`tlsrec` до предела), раздутое добивкой до 3 КБ, сегментами по
+/// 500 байт, как у сервера MTProto с узким окном (#389 nevod). Поток под ним — 18 КБ: длиннее
+/// одной записи, и копилка, ждущая «одну запись», замолчала бы на середине.
+fn records_by_the_byte() -> Vec<Head> {
+    let hello = padded(&tls::build_client_hello("edge.tidalcache.uk"), 3000);
+    segmented(1299, &framed(&message(&hello), 1), 500)
+}
+
+/// SOCKS5 к адресу и раздутое приветствие по байту в записи, сегментами по 300: поток туннеля
+/// длиннее одной записи, и потолок копилки у туннеля обязан быть головой, а не записью.
+fn socks_records() -> Vec<Head> {
+    let hello = padded(&tls::build_client_hello("rr1.googlevideo.com"), 3000);
+    let stream: Vec<u8> = [5u8, 1, 0, 5, 1, 0, 1, 10, 0, 0, 1, 1, 187]
+        .into_iter()
+        .chain(framed(&message(&hello), 1))
+        .collect();
+    segmented(1499, &stream, 300)
+}
+
+/// `CONNECT` к адресу и приветствие в записях по 64 байта, сегментами по 100.
+fn http_records() -> Vec<Head> {
+    let stream: Vec<u8> = b"CONNECT 157.240.0.35:443 HTTP/1.1\r\nHost: 157.240.0.35:443\r\n\r\n"
+        .iter()
+        .copied()
+        .chain(framed(
+            &message(&tls::build_client_hello("scontent.xx.fbcdn.net")),
+            64,
+        ))
+        .collect();
+    segmented(1699, &stream, 100)
+}
+
 fn wires() -> Vec<(&'static str, Vec<Head>)> {
     vec![
         ("chrome_hello", chrome()),
@@ -218,6 +268,9 @@ fn wires() -> Vec<(&'static str, Vec<Head>)> {
         ("socks_split", socks_split()),
         ("chrome_quic_padded", chrome_quic_padded()),
         ("http_split", http_split()),
+        ("records_by_the_byte", records_by_the_byte()),
+        ("socks_records", socks_records()),
+        ("http_records", http_records()),
     ]
 }
 
@@ -233,6 +286,10 @@ fn every_wire_is_named() {
         ("socks_split", "youtube.com"),
         ("chrome_quic_padded", "youtube.com"),
         ("http_split", "static.xx.fbcdn.net"),
+        ("records_by_the_byte", "edge.tidalcache.uk"),
+        // Адресат SOCKS и CONNECT — адрес: имя назовёт приветствие, собранное по записям.
+        ("socks_records", "rr1.googlevideo.com"),
+        ("http_records", "scontent.xx.fbcdn.net"),
     ];
     wires()
         .into_iter()

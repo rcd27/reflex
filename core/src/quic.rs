@@ -11,6 +11,8 @@
 use ring::aead::{quic as hp, Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use ring::hkdf::{Salt, HKDF_SHA256};
 
+use crate::tls::recorded;
+
 /// Соль первоначальных ключей, QUIC v1 (RFC 9001 §5.2). Константа протокола, не наша.
 const INITIAL_SALT_V1: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
@@ -329,22 +331,6 @@ pub fn hello_of(pieces: &[(u64, Vec<u8>)]) -> Option<Vec<u8>> {
 /// Достать имя из голого рукопожатия.
 fn extract_from_handshake(handshake: &[u8]) -> Option<String> {
     recorded(handshake).and_then(|record| crate::tls::extract_sni(&record))
-}
-
-/// Голое рукопожатие в заголовке записи. В TLS поверх TCP `ClientHello` завёрнут в ЗАПИСЬ, в QUIC
-/// записи нет — рукопожатие лежит голым, а готовый разбор (`reflex_core::tls`) ждёт запись.
-/// Оборачиваем в заголовок записи, а не пишем второй разбор: своя реализация была бы ВТОРОЙ правдой
-/// о том, что такое `ClientHello`.
-fn recorded(handshake: &[u8]) -> Option<Vec<u8>> {
-    let length = u16::try_from(handshake.len()).ok()?;
-    Some(
-        [0x16, 0x03, 0x01]
-            .iter()
-            .copied()
-            .chain(length.to_be_bytes())
-            .chain(handshake.iter().copied())
-            .collect(),
-    )
 }
 
 #[cfg(test)]
