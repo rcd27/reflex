@@ -15,7 +15,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use libc::{c_int, c_void, recv, send, socket, AF_NETLINK, MSG_DONTWAIT, SOCK_CLOEXEC, SOCK_RAW};
 
 use super::batch::{framed, judged, Framed, Message, Refusal, Removal};
-use super::support::{kernel, supports, Need, Unsupported};
+use super::support::{kernel, supports, Kernel, Need, Unsupported};
 use crate::netlink::errno;
 
 const NETLINK_NETFILTER: c_int = 12;
@@ -76,15 +76,16 @@ pub struct Owner {
     next: u32,
     room: Room,
     removal: Removal,
+    has: Kernel,
 }
 
 impl Owner {
-    /// Открыть сокет-владелец. Ядро старше 5.12 owned-таблицу не умеет — отказ сразу, с версией.
+    /// Открыть сокет-владелец и запомнить ядро. Что ядро обязано уметь, выводится из пачки
+    /// ([`Owner::commit`]): обычной таблице 5.12 не нужен (nevod#393).
     pub fn open() -> Result<Owner, NftError> {
         let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
             .map_err(|e| NftError::Unsupported(Unsupported::Unreadable(e.to_string())))?;
         let has = kernel(&release).map_err(NftError::Unsupported)?;
-        supports(has, Need::OwnedTable).map_err(NftError::Unsupported)?;
         let raw = unsafe { socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER) };
         match raw < 0 {
             true => Err(NftError::Socket(errno())),
@@ -96,6 +97,7 @@ impl Owner {
                     next: 1,
                     room,
                     removal: Removal::on(has),
+                    has,
                 })
             }
         }
@@ -114,6 +116,10 @@ impl Owner {
     /// подняты под пачку: ядро отвергает датаграмму длиннее `sk_sndbuf` (`EMSGSIZE`), а все
     /// подтверждения встают в очередь приёма до первого `recv` и переполняют её (`ENOBUFS`).
     pub fn commit(&mut self, messages: &[Message]) -> Result<(), NftError> {
+        needed(messages)
+            .into_iter()
+            .try_for_each(|need| supports(self.has, need))
+            .map_err(NftError::Unsupported)?;
         mismatched(messages).map_or(Ok(()), |set| Err(NftError::Mismatched { set }))?;
         let batch = framed(messages, self.next, self.removal);
         self.next = batch
@@ -202,6 +208,32 @@ impl reflex_os::scope::Resource for Owner {
         drop(self.fd);
         Ok(())
     }
+}
+
+/// Что ядро обязано уметь ради этой пачки: owned-таблица — 5.12, правило по cgroup — 5.13. Отказ —
+/// до отправки и с причиной, а не `EOPNOTSUPP` посреди пачки (nevod#393).
+pub(super) fn needed(messages: &[Message]) -> Vec<Need> {
+    let owned = messages
+        .iter()
+        .any(|m| matches!(m, Message::Table(t) if t.owned));
+    let cgroup = messages.iter().any(|m| match m {
+        Message::Rule(rule) => rule
+            .program
+            .iter()
+            .any(|e| matches!(e, super::expr::Expr::Cgroup { .. })),
+        Message::Table(_)
+        | Message::Chain(_)
+        | Message::Set(_)
+        | Message::Add { .. }
+        | Message::Remove { .. } => false,
+    });
+    [
+        owned.then_some(Need::OwnedTable),
+        cgroup.then_some(Need::SocketCgroup),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Первое множество, в чьё сообщение попали элементы чужого ключа.

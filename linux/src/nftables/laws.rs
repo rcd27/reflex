@@ -670,6 +670,35 @@ fn elements_of_a_foreign_key_are_refused_at_the_door() {
     );
 }
 
+/// Что ядро обязано уметь, выводится из пачки: обычной таблице 5.12 не нужен, owned — нужен,
+/// правило по cgroup — 5.13 (nevod#393 п. 8).
+#[test]
+fn the_kernel_needed_is_read_from_the_batch() {
+    let table = |owned| {
+        Message::Table(Table {
+            family: Family::Inet,
+            name: "nevod".into(),
+            owned,
+        })
+    };
+    let cgroup = Rule::new(
+        &look_out(),
+        vec![Condition::Cgroup { level: 3, id: 1 }],
+        None,
+        None,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(super::socket::needed(&[table(false)]), Vec::new());
+    assert_eq!(
+        super::socket::needed(&[table(true)]),
+        vec![Need::OwnedTable]
+    );
+    assert_eq!(
+        super::socket::needed(&[table(false), Message::Rule(cgroup)]),
+        vec![Need::SocketCgroup]
+    );
+}
+
 /// Исход пачки: отвергнуто своё сообщение или фиксация — «не применено» (пачка атомарна); только
 /// чужой номер и молчание — «не известно», и повторять вслепую нельзя (nevod#393).
 #[test]
