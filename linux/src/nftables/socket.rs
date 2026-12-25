@@ -40,8 +40,34 @@ pub enum NftError {
     },
     Send(i32),
     Recv(i32),
-    /// Ядро не применило пачку — почему.
+    /// Ядро не применило пачку — почему: отвергнуто своё сообщение или фиксация, а пачка
+    /// атомарна.
     Refused(Vec<Refusal>),
+    /// Пачка отправлена, а применило ли её ядро — не известно. Повторять вслепую нельзя: `NEWRULE`
+    /// с `APPEND` не идемпотентен, правило задвоится (nevod#393, google/nftables
+    /// `nftables_test.go`: `ENOBUFS` при 2048 применённых правилах).
+    Unsettled(Unknown),
+}
+
+/// Почему исход пачки не известен.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unknown {
+    /// Ответы не уместились в очередь приёма (`ENOBUFS` после отправки).
+    Overrun,
+    /// Своих отказов нет, но есть чужой номер или сообщение без ответа.
+    Unclear(Vec<Refusal>),
+}
+
+/// Отказы ядра — в исход: отвергнуто своё сообщение или фиксация — «не применено» (пачка атомарна);
+/// остались только чужие номера и молчание — «не известно».
+pub(super) fn settled(refusals: Vec<Refusal>) -> NftError {
+    let own = refusals
+        .iter()
+        .any(|r| matches!(r, Refusal::Message { .. } | Refusal::Commit { .. }));
+    match own {
+        true => NftError::Refused(refusals),
+        false => NftError::Unsettled(Unknown::Unclear(refusals)),
+    }
 }
 
 /// Владелец таблиц: сокет и номер следующего сообщения.
@@ -108,8 +134,11 @@ impl Owner {
         match sent < 0 {
             true => Err(NftError::Send(errno())),
             false => {
-                let replies = self.drained()?;
-                judged(&replies, &batch).map_err(NftError::Refused)
+                let replies = self.drained().map_err(|e| match e {
+                    NftError::Recv(libc::ENOBUFS) => NftError::Unsettled(Unknown::Overrun),
+                    other => other,
+                })?;
+                judged(&replies, &batch).map_err(settled)
             }
         }
     }

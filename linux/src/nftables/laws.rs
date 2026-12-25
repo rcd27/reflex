@@ -669,3 +669,31 @@ fn elements_of_a_foreign_key_are_refused_at_the_door() {
         Some("heard".to_owned())
     );
 }
+
+/// Исход пачки: отвергнуто своё сообщение или фиксация — «не применено» (пачка атомарна); только
+/// чужой номер и молчание — «не известно», и повторять вслепую нельзя (nevod#393).
+#[test]
+fn only_own_refusals_mean_not_applied() {
+    let own = Refusal::Message {
+        doing: Doing::Table("nevod".into()),
+        errno: libc::EPERM,
+    };
+    let commit = Refusal::Commit {
+        errno: libc::ENOMEM,
+    };
+    let foreign = Refusal::Foreign {
+        seq: 77,
+        errno: libc::EINVAL,
+    };
+    let silent = Refusal::Unanswered {
+        doing: Doing::Set("heard".into()),
+    };
+    let refused = |rs: Vec<Refusal>| matches!(super::socket::settled(rs), NftError::Refused(_));
+    assert!(refused(vec![own.clone()]));
+    assert!(refused(vec![commit]));
+    assert!(refused(vec![foreign.clone(), own]), "свой отказ решает");
+    assert_eq!(
+        super::socket::settled(vec![foreign.clone(), silent.clone()]),
+        NftError::Unsettled(Unknown::Unclear(vec![foreign, silent]))
+    );
+}
