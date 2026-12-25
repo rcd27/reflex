@@ -7,6 +7,7 @@ const NESTED: u16 = 0x8000;
 // Универсальные типы netlink-сообщений — общие для ctnetlink и очереди (дважды объявленные,
 // разошлись бы молча, потому здесь, к остальному netlink-словарю).
 pub(crate) const NLMSG_ERROR: u16 = 2;
+#[cfg(any(feature = "conntrack", feature = "nfqueue"))]
 pub(crate) const NLMSG_DONE: u16 = 3;
 
 /// Errno последнего системного вызова — общий для всех netlink-дверей (дамп, очередь). Один дом,
@@ -25,18 +26,21 @@ pub(crate) fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
         .map(|two| u16::from_ne_bytes([two[0], two[1]]))
 }
 
+#[cfg(any(feature = "conntrack", feature = "nfqueue"))]
 pub(crate) fn be16_at(bytes: &[u8], at: usize) -> Option<u16> {
     bytes
         .get(at..at + 2)
         .map(|two| u16::from_be_bytes([two[0], two[1]]))
 }
 
+#[cfg(any(feature = "conntrack", feature = "nfqueue"))]
 pub(crate) fn be32_at(bytes: &[u8], at: usize) -> Option<u32> {
     bytes
         .get(at..at + 4)
         .map(|four| u32::from_be_bytes([four[0], four[1], four[2], four[3]]))
 }
 
+#[cfg(any(feature = "conntrack", feature = "nfqueue"))]
 pub(crate) fn be64_at(bytes: &[u8], at: usize) -> Option<u64> {
     bytes.get(at..at + 8).map(|eight| {
         u64::from_be_bytes([
@@ -61,6 +65,7 @@ pub(crate) fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
 pub(crate) const HDR: usize = 16;
 
 /// Порция ответа netlink: что в ней узнано и чем она кончилась.
+#[cfg(any(feature = "conntrack", feature = "nfqueue"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Portion<T> {
     More(Vec<T>),
@@ -73,6 +78,7 @@ pub(crate) enum Portion<T> {
 /// на любой границе прекращает обход, не уводит указатель в мусор. `NLMSG_ERROR` с нулём —
 /// подтверждение, а не отказ. `pick` видит тип сообщения и тело без заголовка; чего не узнал —
 /// пропускается.
+#[cfg(any(feature = "conntrack", feature = "nfqueue"))]
 pub(crate) fn portion_of<T>(buffer: &[u8], pick: impl Fn(u16, &[u8]) -> Option<T>) -> Portion<T> {
     fn walk<T>(rest: &[u8], so_far: Vec<T>, pick: &dyn Fn(u16, &[u8]) -> Option<T>) -> Portion<T> {
         match (u32_at(rest, 0).map(|len| len as usize), u16_at(rest, 4)) {
@@ -100,10 +106,12 @@ pub(crate) fn portion_of<T>(buffer: &[u8], pick: impl Fn(u16, &[u8]) -> Option<T
 
 /// Обход TLV одного уровня. Длина в заголовке включает его самого; короче заголовка — обрыв, обход
 /// прекращается, а не пропускает байты наугад.
+#[cfg(any(test, feature = "conntrack", feature = "nfqueue"))]
 pub(crate) struct Attrs<'a> {
     rest: &'a [u8],
 }
 
+#[cfg(any(test, feature = "conntrack", feature = "nfqueue"))]
 impl<'a> Iterator for Attrs<'a> {
     type Item = (u16, &'a [u8]);
 
@@ -130,6 +138,7 @@ impl<'a> Iterator for Attrs<'a> {
     }
 }
 
+#[cfg(any(test, feature = "conntrack", feature = "nfqueue"))]
 pub(crate) fn attrs(body: &[u8]) -> Attrs<'_> {
     Attrs { rest: body }
 }

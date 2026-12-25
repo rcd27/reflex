@@ -366,6 +366,82 @@ fn the_timeout_flag_follows_the_timeout() {
     assert!(!timeout(&without));
 }
 
+/// Ответ ядра на сообщение `seq`: `NLMSG_ERROR` с кодом (ноль — подтверждение) и заголовком
+/// исходного сообщения.
+fn answer(seq: u32, code: i32) -> Vec<u8> {
+    let len = 16 + 4 + 16u32;
+    len.to_ne_bytes()
+        .into_iter()
+        .chain(2u16.to_ne_bytes())
+        .chain(0u16.to_ne_bytes())
+        .chain(seq.to_ne_bytes())
+        .chain(0u32.to_ne_bytes())
+        .chain(code.to_ne_bytes())
+        .chain([0u8; 16])
+        .collect()
+}
+
+fn small_batch() -> Framed {
+    framed(
+        &[
+            Message::Table(Table {
+                family: Family::Inet,
+                name: "nevod".into(),
+                owned: true,
+            }),
+            Message::Chain(look_out()),
+            Message::Set(heard()),
+        ],
+        7,
+    )
+}
+
+/// ЗАКОН ответа: каждый отказ ядра сопоставлен ровно своему сообщению по номеру; ответ на номер,
+/// которого пачка не посылала, — отказ, а не тишина; отказ фиксации приходит на номер BEGIN;
+/// сообщение без подтверждения — тоже отказ; оборванный хвост ответа не роняет разбор.
+#[test]
+fn every_kernel_answer_finds_its_message() {
+    let batch = small_batch();
+    let seqs: Vec<u32> = batch.sent.iter().map(|s| s.seq).collect();
+    let acks: Vec<u8> = seqs.iter().flat_map(|s| answer(*s, 0)).collect();
+    assert_eq!(judged(&acks, &batch), Ok(()));
+    let chain_refused: Vec<u8> = [
+        answer(seqs[0], 0),
+        answer(seqs[1], -libc::ENOENT),
+        answer(seqs[2], 0),
+    ]
+    .concat();
+    assert_eq!(
+        judged(&chain_refused, &batch),
+        Err(vec![Refusal::Message {
+            doing: Doing::Chain("look-out".into()),
+            errno: libc::ENOENT
+        }])
+    );
+    let commit: Vec<u8> = [acks.clone(), answer(batch.begin, -libc::EPERM)].concat();
+    assert_eq!(
+        judged(&commit, &batch),
+        Err(vec![Refusal::Commit { errno: libc::EPERM }])
+    );
+    let foreign: Vec<u8> = [acks.clone(), answer(999, -libc::EINVAL)].concat();
+    assert_eq!(
+        judged(&foreign, &batch),
+        Err(vec![Refusal::Foreign {
+            seq: 999,
+            errno: libc::EINVAL
+        }])
+    );
+    let silent: Vec<u8> = [answer(seqs[0], 0), answer(seqs[1], 0)].concat();
+    assert_eq!(
+        judged(&silent, &batch),
+        Err(vec![Refusal::Unanswered {
+            doing: Doing::Set("heard".into())
+        }])
+    );
+    let torn: Vec<u8> = [acks.clone(), answer(seqs[0], -1)[..10].to_vec()].concat();
+    assert_eq!(judged(&torn, &batch), Ok(()));
+}
+
 /// ЗАКОН пачки: BEGIN первым, END последним, номера строго растут, опись совпадает с заголовками.
 /// Элементы режутся так, что ни одно тело не длиннее u16, и опись считает каждый элемент ровно раз.
 #[test]

@@ -5,7 +5,7 @@
 
 use super::expr::string;
 use super::model::{Chain, Element, Rule, Set, Table};
-use crate::netlink::{nested, tlv};
+use crate::netlink::{aligned, i32_at, nested, tlv, u16_at, u32_at, HDR, NLMSG_ERROR};
 
 const NFNL_SUBSYS_NFTABLES: u16 = 10;
 const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
@@ -58,11 +58,86 @@ pub struct Sent {
     pub doing: Doing,
 }
 
-/// Пачка в байтах и опись её сообщений.
+/// Пачка в байтах и опись её сообщений. `begin` — номер `BATCH_BEGIN`: отказ фиксации ядро
+/// возвращает на его заголовок.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Framed {
     pub bytes: Vec<u8>,
+    pub begin: u32,
     pub sent: Vec<Sent>,
+}
+
+/// Почему пачка не применена. Ядро откатывает пачку целиком, так что любой отказ значит «не
+/// применено ничего»; отказы перечислены, чтобы назвать причину человеку.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// Сообщение отвергнуто — его errno (положительный, как в `errno.h`).
+    Message { doing: Doing, errno: i32 },
+    /// Фиксация отвергнута (ответ на `BATCH_BEGIN`).
+    Commit { errno: i32 },
+    /// Ответ на номер, которого пачка не посылала: чужое в сокете — тоже отказ, а не тишина.
+    Foreign { seq: u32, errno: i32 },
+    /// Сообщение просило подтверждения и не получило ни его, ни отказа.
+    Unanswered { doing: Doing },
+}
+
+/// Ответы ядра — номер и код каждого `NLMSG_ERROR` (ноль — подтверждение). Обрыв на любой границе
+/// прекращает обход. Чтение полей — общими помощниками netlink: два чтения одних байтов разошлись
+/// бы молча.
+fn answers(replies: &[u8]) -> Vec<(u32, i32)> {
+    let whole = |rest: &&[u8]| {
+        u32_at(rest, 0).is_some_and(|len| len as usize >= HDR && len as usize <= rest.len())
+    };
+    std::iter::successors(Some(replies).filter(whole), |rest| {
+        u32_at(rest, 0)
+            .and_then(|len| rest.get(aligned(len as usize)..))
+            .filter(whole)
+    })
+    .filter(|m| u16_at(m, 4) == Some(NLMSG_ERROR))
+    .filter_map(|m| Some((u32_at(m, 8)?, i32_at(m, HDR)?)))
+    .collect()
+}
+
+/// Исход пачки по ответам ядра: применена — только если на каждое сообщение пришло подтверждение и
+/// нет ни одного отказа.
+pub fn judged(replies: &[u8], framed: &Framed) -> Result<(), Vec<Refusal>> {
+    let answers = answers(replies);
+    let errno = |code: i32| -code;
+    let refused: Vec<Refusal> = answers
+        .iter()
+        .filter(|(_, code)| *code != 0)
+        .map(|(seq, code)| {
+            match (
+                *seq == framed.begin,
+                framed.sent.iter().find(|s| s.seq == *seq),
+            ) {
+                (true, _) => Refusal::Commit {
+                    errno: errno(*code),
+                },
+                (false, Some(sent)) => Refusal::Message {
+                    doing: sent.doing.clone(),
+                    errno: errno(*code),
+                },
+                (false, None) => Refusal::Foreign {
+                    seq: *seq,
+                    errno: errno(*code),
+                },
+            }
+        })
+        .collect();
+    let unanswered: Vec<Refusal> = framed
+        .sent
+        .iter()
+        .filter(|s| !answers.iter().any(|(seq, _)| *seq == s.seq))
+        .map(|s| Refusal::Unanswered {
+            doing: s.doing.clone(),
+        })
+        .collect();
+    match (refused.is_empty(), unanswered.is_empty()) {
+        (true, true) => Ok(()),
+        (false, _) => Err(refused),
+        (true, false) => Err(unanswered),
+    }
 }
 
 fn header(len: usize, kind: u16, flags: u16, seq: u32) -> Vec<u8> {
@@ -259,7 +334,11 @@ pub fn framed(messages: &[Message], first: u32) -> Framed {
         .chain([batch(NFNL_MSG_BATCH_END, end_seq)])
         .flatten()
         .collect();
-    Framed { bytes, sent }
+    Framed {
+        bytes,
+        begin: first,
+        sent,
+    }
 }
 
 /// Семейство служебных сообщений пачки.
