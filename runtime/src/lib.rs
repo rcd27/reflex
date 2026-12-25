@@ -17,6 +17,8 @@ pub mod ladder;
 // другим законом останова (докблок `race.rs`).
 pub mod race;
 
+// МОСТ ОТМЕНЫ — будущее, кончающееся с отменой области `reflex_os::scope` (nevod#392).
+pub mod cancel;
 pub mod clock;
 pub mod pid;
 pub mod signal;

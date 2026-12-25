@@ -12,7 +12,9 @@ reflex-core = { path = "../core" }
 reflex-os = { path = "../os" }
 libc = "0.2"
 futures = "0.3"
-tokio = { version = "1", features = ["time", "sync", "rt", "signal", "macros"] }
+# `net` — ради `AsyncFd`: мост отмены области ждёт её дескриптор в реакторе (nevod#392). 1.55 —
+# `AsyncFd::register_with_interest`: прежний `with_interest` объявлен unsound (tokio#8587).
+tokio = { version = "1.55", features = ["time", "sync", "rt", "signal", "macros", "net"] }
 pin-project-lite = "0.2"
 smallvec = "1"
 
