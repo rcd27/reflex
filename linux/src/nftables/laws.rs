@@ -1,0 +1,437 @@
+//! Законы примитива nf_tables (nevod#391). Байты сверяются с ДВУМЯ независимыми оракулами:
+//! эталонами google/nftables, снятыми `strace` с живого `nft` (`references/google-nftables/
+//! nftables_test.go`), и раскладкой, выведенной из исходников `nft`/libnftnl для нашего правила.
+//! Сравнение каноническое: внутри вложения порядок атрибутов ядру безразличен (и `nft`, и google
+//! пишут его по-своему), порядок элементов списка — значим.
+
+use std::net::Ipv4Addr;
+use std::time::Duration;
+
+use super::batch::body;
+use super::expr::{Base, CmpOp, Expr, MetaKey, Reg};
+use super::*;
+use crate::netlink::{nested, tlv};
+
+const NESTED: u16 = 0x8000;
+
+/// Дерево атрибутов: лист — байты, вложение — дети.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Node {
+    Leaf(u16, Vec<u8>),
+    Nest(u16, Vec<Node>),
+}
+
+fn tree(bytes: &[u8]) -> Vec<Node> {
+    let whole = |rest: &&[u8]| {
+        rest.len() >= 4 && {
+            let len = u16::from_ne_bytes([rest[0], rest[1]]) as usize;
+            (4..=rest.len()).contains(&len)
+        }
+    };
+    std::iter::successors(Some(bytes).filter(whole), |rest| {
+        let len = u16::from_ne_bytes([rest[0], rest[1]]) as usize;
+        rest.get(((len + 3) & !3).min(rest.len())..).filter(whole)
+    })
+    .map(|rest| {
+        let len = u16::from_ne_bytes([rest[0], rest[1]]) as usize;
+        let kind = u16::from_ne_bytes([rest[2], rest[3]]);
+        let body = rest[4..len].to_vec();
+        match kind & NESTED {
+            0 => Node::Leaf(kind, body),
+            _ => Node::Nest(kind & !NESTED, tree(&body)),
+        }
+    })
+    .collect()
+}
+
+/// Канон: дети вложения упорядочены, кроме списков (все дети — `NFTA_LIST_ELEM`, тип 1).
+fn canonical(nodes: Vec<Node>) -> Vec<Node> {
+    let list = nodes.len() > 1 && nodes.iter().all(|n| matches!(n, Node::Nest(1, _)));
+    let inner: Vec<Node> = nodes
+        .into_iter()
+        .map(|n| match n {
+            Node::Nest(kind, children) => Node::Nest(kind, canonical(children)),
+            leaf @ Node::Leaf(..) => leaf,
+        })
+        .collect();
+    match list {
+        true => inner,
+        false => {
+            let sorted: std::collections::BTreeSet<Node> = inner.into_iter().collect();
+            sorted.into_iter().collect()
+        }
+    }
+}
+
+/// Пустое дерево с пустым совпало бы всегда — такое сравнение ничего не свидетельствует.
+fn same(ours: &[u8], theirs: &[u8]) -> bool {
+    let (a, b) = (canonical(tree(ours)), canonical(tree(theirs)));
+    !a.is_empty() && a == b
+}
+
+/// Тела сообщений: `nfgenmsg` (4 байта) — байт в байт, атрибуты — канонически.
+fn same_body(ours: &[u8], theirs: &[u8]) -> bool {
+    ours[..4] == theirs[..4] && same(&ours[4..], &theirs[4..])
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap_or_default())
+        .collect()
+}
+
+/// Атрибут `kind` верхнего уровня тела сообщения (после `nfgenmsg`).
+fn attribute(body: &[u8], kind: u16) -> Vec<u8> {
+    tree(&body[4..])
+        .into_iter()
+        .find_map(|n| match n {
+            Node::Nest(k, children) if k == kind => {
+                Some(children.iter().flat_map(reencoded).collect::<Vec<u8>>())
+            }
+            Node::Nest(..) | Node::Leaf(..) => None,
+        })
+        .unwrap_or_default()
+}
+
+fn reencoded(node: &Node) -> Vec<u8> {
+    let (kind, body) = match node {
+        Node::Leaf(k, b) => (*k, b.clone()),
+        Node::Nest(k, children) => (*k | NESTED, children.iter().flat_map(reencoded).collect()),
+    };
+    let len = (4 + body.len()) as u16;
+    len.to_ne_bytes()
+        .into_iter()
+        .chain(kind.to_ne_bytes())
+        .chain(body.iter().copied())
+        .chain(std::iter::repeat_n(0, ((body.len() + 3) & !3) - body.len()))
+        .collect()
+}
+
+/// ЗАКОН на сам оракул: перестановка атрибутов внутри вложения — то же; другое значение и другой
+/// порядок элементов списка — не то же. Без этого «совпало» не свидетельствовало бы ничего.
+#[test]
+fn the_comparator_tells_apart_what_the_kernel_tells_apart() {
+    let a = [tlv(1, &[1]), tlv(2, &[2])].concat();
+    let swapped = [tlv(2, &[2]), tlv(1, &[1])].concat();
+    let changed = [tlv(1, &[1]), tlv(2, &[3])].concat();
+    assert!(same(&a, &swapped));
+    assert!(!same(&a, &changed));
+    let list = |x: u8, y: u8| [nested(1, &tlv(1, &[x])), nested(1, &tlv(1, &[y]))].concat();
+    assert!(!same(&list(1, 2), &list(2, 1)), "порядок выражений значим");
+}
+
+fn filter_table() -> Table {
+    Table {
+        family: Family::Ipv4,
+        name: "filter".into(),
+        owned: false,
+    }
+}
+
+/// Оракул 1 (google, `TestConfigureRangePort`, строка 5480): таблица и базовая цепочка — байт в
+/// байт после канона.
+#[test]
+fn the_table_and_the_base_chain_match_live_nft() {
+    let table = body(&Message::Table(filter_table()));
+    assert!(same_body(
+        &table[0],
+        b"\x02\x00\x00\x00\x0b\x00\x01\x00\x66\x69\x6c\x74\x65\x72\x00\x00\x08\x00\x02\x00\x00\x00\x00\x00"
+    ));
+    let chain = body(&Message::Chain(Chain {
+        family: Family::Ipv4,
+        table: "filter".into(),
+        name: "forward".into(),
+        hook: Hook::Forward,
+        priority: 0,
+    }));
+    assert!(same_body(
+        &chain[0],
+        b"\x02\x00\x00\x00\x0b\x00\x01\x00\x66\x69\x6c\x74\x65\x72\x00\x00\x0c\x00\x03\x00\x66\x6f\x72\x77\x61\x72\x64\x00\x14\x00\x04\x80\x08\x00\x01\x00\x00\x00\x00\x02\x08\x00\x02\x00\x00\x00\x00\x00\x0b\x00\x07\x00\x66\x69\x6c\x74\x65\x72\x00\x00"
+    ));
+}
+
+/// Оракул 1: выражения `meta l4proto tcp th sport != 2024-2030 return` — список выражений правила
+/// живого `nft`. Регистр 1 — слот 0.
+#[test]
+fn kernel_expressions_match_live_nft() {
+    let r = Reg::Slot(0);
+    let ours: Vec<u8> = [
+        Expr::Meta {
+            key: MetaKey::L4proto,
+            dreg: r,
+        },
+        Expr::Cmp {
+            sreg: r,
+            op: CmpOp::Eq,
+            data: vec![6],
+        },
+        Expr::Payload {
+            dreg: r,
+            base: Base::Transport,
+            offset: 0,
+            len: 2,
+        },
+        Expr::Range {
+            sreg: r,
+            op: CmpOp::Neq,
+            from: vec![0x07, 0xe8],
+            to: vec![0x07, 0xee],
+        },
+        Expr::Immediate(Verdict::Return),
+    ]
+    .iter()
+    .flat_map(Expr::encoded)
+    .collect();
+    let live = b"\x02\x00\x00\x00\x0b\x00\x01\x00\x66\x69\x6c\x74\x65\x72\x00\x00\x0c\x00\x02\x00\x66\x6f\x72\x77\x61\x72\x64\x00\x08\x00\x09\x00\x00\x00\x00\x01\xf4\x00\x04\x80\x24\x00\x01\x80\x09\x00\x01\x00\x6d\x65\x74\x61\x00\x00\x00\x00\x14\x00\x02\x80\x08\x00\x02\x00\x00\x00\x00\x10\x08\x00\x01\x00\x00\x00\x00\x01\x2c\x00\x01\x80\x08\x00\x01\x00\x63\x6d\x70\x00\x20\x00\x02\x80\x08\x00\x01\x00\x00\x00\x00\x01\x08\x00\x02\x00\x00\x00\x00\x00\x0c\x00\x03\x80\x05\x00\x01\x00\x06\x00\x00\x00\x34\x00\x01\x80\x0c\x00\x01\x00\x70\x61\x79\x6c\x6f\x61\x64\x00\x24\x00\x02\x80\x08\x00\x01\x00\x00\x00\x00\x01\x08\x00\x02\x00\x00\x00\x00\x02\x08\x00\x03\x00\x00\x00\x00\x00\x08\x00\x04\x00\x00\x00\x00\x02\x3c\x00\x01\x80\x0a\x00\x01\x00\x72\x61\x6e\x67\x65\x00\x00\x00\x2c\x00\x02\x80\x08\x00\x01\x00\x00\x00\x00\x01\x08\x00\x02\x00\x00\x00\x00\x01\x0c\x00\x03\x80\x06\x00\x01\x00\x07\xe8\x00\x00\x0c\x00\x04\x80\x06\x00\x01\x00\x07\xee\x00\x00\x30\x00\x01\x80\x0e\x00\x01\x00\x69\x6d\x6d\x65\x64\x69\x61\x74\x65\x00\x00\x00\x1c\x00\x02\x80\x08\x00\x01\x00\x00\x00\x00\x00\x10\x00\x02\x80\x0c\x00\x02\x80\x08\x00\x01\x00\xff\xff\xff\xfb";
+    assert!(same(&ours, &attribute(live, 4)));
+}
+
+/// Оракул 1 (`TestLog`, строка 1312): `log prefix nftables` без группы.
+#[test]
+fn the_log_expression_matches_live_nft() {
+    let ours = Expr::Log {
+        group: None,
+        prefix: Some("nftables".into()),
+    }
+    .encoded();
+    let live = b"\x02\x00\x00\x00\x0e\x00\x01\x00\x69\x70\x76\x34\x74\x61\x62\x6c\x65\x00\x00\x00\x10\x00\x02\x00\x69\x70\x76\x34\x63\x68\x61\x69\x6e\x2d\x31\x00\x08\x00\x09\x00\x00\x00\x00\x01\x24\x00\x04\x80\x20\x00\x01\x80\x08\x00\x01\x00\x6c\x6f\x67\x00\x14\x00\x02\x80\x0d\x00\x02\x00\x6e\x66\x74\x61\x62\x6c\x65\x73\x00\x00\x00\x00";
+    assert!(same(&ours, &attribute(live, 4)));
+}
+
+fn heard() -> Set {
+    Set {
+        family: Family::Inet,
+        table: "nevod".into(),
+        name: "heard".into(),
+        id: 0,
+        key: Key::new(vec![
+            Field::InetProto,
+            Field::Ipv4Addr,
+            Field::InetService,
+            Field::Ipv4Addr,
+            Field::InetService,
+        ])
+        .unwrap_or_else(|| unreachable!("пять полей — в пределе")),
+        timeout: Some(Duration::from_secs(600)),
+        size: Some(65_536),
+    }
+}
+
+fn look_out() -> Chain {
+    Chain {
+        family: Family::Inet,
+        table: "nevod".into(),
+        name: "look-out".into(),
+        hook: Hook::Output,
+        priority: -150,
+    }
+}
+
+/// Оракул 2 (раскладка, выведенная из `nft`/libnftnl, nevod#391): правило наблюдения невода целиком
+/// — `meta nfproto ipv4 ct direction original ct original bytes 1-214272 meta l4proto . ip saddr .
+/// th sport . ip daddr . th dport != @heard log group 110`. Здесь проверяется и СЛОВАРЬ: регистры
+/// раскладывает он (конкатенация — в 1, 9, 10, 11, 2), перевод порядка байт ставит он.
+#[test]
+fn the_look_rule_compiles_as_nft_would() {
+    let tuple = vec![
+        Packet::L4proto,
+        Packet::Saddr,
+        Packet::Sport,
+        Packet::Daddr,
+        Packet::Dport,
+    ];
+    let rule = Rule::new(
+        &look_out(),
+        vec![
+            Condition::Nfproto(Nfproto::Ipv4),
+            Condition::Direction(CtDir::Original),
+            Condition::Counted {
+                counter: Counter::Bytes,
+                dir: CtDir::Original,
+                range: 1..=214_272,
+            },
+            Condition::Absent(Absent::of(&heard(), tuple).unwrap_or_else(|| unreachable!())),
+        ],
+        Some(Log {
+            group: 110,
+            prefix: None,
+        }),
+        None,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let ours = attribute(&body(&Message::Rule(rule))[0], 4);
+    let derived: Vec<u8> = [
+        "24000180090001006d6574610000000014000280080002000000000f0800010000000001",
+        "2c00018008000100636d700020000280080001000000000108000200000000000c0003800500010002000000",
+        "2000018007000100637400001400028008000200000000010800010000000001",
+        "2c00018008000100636d700020000280080001000000000108000200000000000c0003800500010000000000",
+        "2800018007000100637400001c000280080002000000000f08000100000000010500030000000000",
+        "400001800e000100627974656f726465720000002c00028008000100000000010800020000000001080003000000000108000400000000080800050000000008",
+        "440001800a00010072616e67650000003400028008000100000000010800020000000000100003800c0001000000000000000001100004800c0001000000000000034500",
+        "24000180090001006d657461000000001400028008000200000000100800010000000001",
+        "340001800c0001007061796c6f6164002400028008000100000000090800020000000001080003000000000c0800040000000004",
+        "340001800c0001007061796c6f61640024000280080001000000000a080002000000000208000300000000000800040000000002",
+        "340001800c0001007061796c6f61640024000280080001000000000b080002000000000108000300000000100800040000000004",
+        "340001800c0001007061796c6f616400240002800800010000000002080002000000000208000300000000020800040000000002",
+        "380001800b0001006c6f6f6b757000002800028008000200000000010a000100686561726400000008000400000000000800050000000001",
+        "18000180080001006c6f67000c00028006000100006e0000",
+    ]
+    .iter()
+    .flat_map(|h| hex(h))
+    .collect();
+    assert!(same(&ours, &derived));
+}
+
+/// Оракул 2: ключ элемента — `tcp . 192.168.2.244 . 48782 . 82.40.49.230 . 443`, поля в сетевом
+/// порядке, каждое дополнено до 4 байт.
+#[test]
+fn an_element_key_is_cells_of_four() {
+    let element = Element::of(
+        &heard().key,
+        &[
+            Value::Proto(6),
+            Value::Addr(Ipv4Addr::new(192, 168, 2, 244)),
+            Value::Port(48782),
+            Value::Addr(Ipv4Addr::new(82, 40, 49, 230)),
+            Value::Port(443),
+        ],
+    )
+    .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        element.bytes(),
+        hex("06000000c0a802f4be8e0000522831e601bb0000")
+    );
+    assert_eq!(element.bytes().len() as u32, heard().key.width());
+}
+
+/// ЗАКОН: ключ — от одного до пяти полей; длина — Σ round_up(len, 4); магия — по 6 бит, первое поле
+/// в старших. Элемент не строится против чужого ключа.
+#[test]
+fn a_key_is_bounded_and_an_element_fits_its_key() {
+    assert_eq!(Key::new(Vec::new()), None);
+    assert_eq!(Key::new(vec![Field::InetService; 6]), None);
+    assert_eq!(heard().key.width(), 20);
+    assert_eq!(heard().key.magic(), 0x0c1c_d1cd);
+    assert_eq!(Element::of(&heard().key, &[Value::Proto(6)]), None);
+    let swapped = [
+        Value::Addr(Ipv4Addr::LOCALHOST),
+        Value::Proto(6),
+        Value::Port(1),
+        Value::Addr(Ipv4Addr::LOCALHOST),
+        Value::Port(2),
+    ];
+    assert_eq!(Element::of(&heard().key, &swapped), None);
+    assert_eq!(
+        Absent::of(&heard(), vec![Packet::Saddr, Packet::L4proto]),
+        None
+    );
+}
+
+/// ЗАКОН: `socket` — только на хуке, где ядро видит сокет.
+#[test]
+fn a_socket_condition_is_refused_where_the_kernel_sees_no_socket() {
+    let cgroup = || vec![Condition::Cgroup { level: 5, id: 42 }];
+    let forward = Chain {
+        hook: Hook::Forward,
+        ..look_out()
+    };
+    assert_eq!(
+        Rule::new(&forward, cgroup(), None, None),
+        Err(Unbuilt::SocketOnHook(Hook::Forward))
+    );
+    assert!(Rule::new(&look_out(), cgroup(), None, Some(Verdict::Return)).is_ok());
+}
+
+/// ЗАКОН: флаг таймаута и атрибут таймаута (мс, big-endian u64) — вместе или никак.
+#[test]
+fn the_timeout_flag_follows_the_timeout() {
+    let with = tree(&body(&Message::Set(heard()))[0][4..]);
+    let flags = |nodes: &[Node]| {
+        nodes.iter().find_map(|n| match n {
+            Node::Leaf(3, b) => Some(b.clone()),
+            Node::Leaf(..) | Node::Nest(..) => None,
+        })
+    };
+    let timeout = |nodes: &[Node]| nodes.iter().any(|n| matches!(n, Node::Leaf(11, _)));
+    assert_eq!(flags(&with), Some(0x10u32.to_be_bytes().to_vec()));
+    assert!(with.contains(&Node::Leaf(11, 600_000u64.to_be_bytes().to_vec())));
+    let without = tree(
+        &body(&Message::Set(Set {
+            timeout: None,
+            ..heard()
+        }))[0][4..],
+    );
+    assert_eq!(flags(&without), Some(0u32.to_be_bytes().to_vec()));
+    assert!(!timeout(&without));
+}
+
+/// ЗАКОН пачки: BEGIN первым, END последним, номера строго растут, опись совпадает с заголовками.
+/// Элементы режутся так, что ни одно тело не длиннее u16, и опись считает каждый элемент ровно раз.
+#[test]
+fn a_batch_is_framed_numbered_and_bounded() {
+    let elements: Vec<Element> = (0..10_000u32)
+        .map(|n| {
+            Element::of(
+                &heard().key,
+                &[
+                    Value::Proto(6),
+                    Value::Addr(Ipv4Addr::from(n)),
+                    Value::Port(1),
+                    Value::Addr(Ipv4Addr::LOCALHOST),
+                    Value::Port(443),
+                ],
+            )
+            .unwrap_or_else(|| unreachable!())
+        })
+        .collect();
+    let messages = vec![
+        Message::Table(Table {
+            family: Family::Inet,
+            name: "nevod".into(),
+            owned: true,
+        }),
+        Message::Set(heard()),
+        Message::Add {
+            set: heard(),
+            elements,
+        },
+    ];
+    let framed = framed(&messages, 100);
+    let headers: Vec<(u32, u16, u32)> = std::iter::successors(Some(&framed.bytes[..]), |rest| {
+        let len = u32::from_ne_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+        rest.get(len..).filter(|r| !r.is_empty())
+    })
+    .map(|m| {
+        (
+            u32::from_ne_bytes([m[0], m[1], m[2], m[3]]),
+            u16::from_ne_bytes([m[4], m[5]]),
+            u32::from_ne_bytes([m[8], m[9], m[10], m[11]]),
+        )
+    })
+    .collect();
+    assert_eq!(headers.first().map(|h| h.1), Some(0x10));
+    assert_eq!(headers.last().map(|h| h.1), Some(0x11));
+    assert!(headers.windows(2).all(|w| w[0].2 < w[1].2), "номера растут");
+    assert_eq!(headers.first().map(|h| h.2), Some(100));
+    let inner: Vec<u32> = headers[1..headers.len() - 1].iter().map(|h| h.2).collect();
+    assert_eq!(inner, framed.sent.iter().map(|s| s.seq).collect::<Vec<_>>());
+    assert!(headers.iter().all(|h| h.0 as usize <= u16::MAX as usize));
+    let added: usize = framed
+        .sent
+        .iter()
+        .map(|s| match &s.doing {
+            Doing::Add { elements, .. } => *elements,
+            Doing::Table(_)
+            | Doing::Chain(_)
+            | Doing::Set(_)
+            | Doing::Rule { .. }
+            | Doing::Remove { .. } => 0,
+        })
+        .sum();
+    assert_eq!(added, 10_000);
+    assert!(
+        framed.sent.len() > 3,
+        "элементы разрезаны на несколько сообщений"
+    );
+}

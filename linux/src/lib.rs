@@ -22,10 +22,13 @@ pub mod conntrack;
 // без них модуль мёртв (в отличие от плана, объявлявшего его безусловно).
 mod inject;
 pub mod leave;
-#[cfg(any(feature = "conntrack", feature = "nfqueue"))]
+#[cfg(any(feature = "conntrack", feature = "nfqueue", feature = "nftables"))]
 pub(crate) mod netlink;
+// nf_tables по netlink: таблица, множества и правила без процесса `nft` (nevod#391).
 #[cfg(feature = "nfqueue")]
 pub mod nfqueue;
+#[cfg(feature = "nftables")]
+pub mod nftables;
 // Журнал ядра: копия пакета с путём (владелец, интерфейсы) без удержания.
 #[cfg(feature = "nflog")]
 pub mod nflog;

@@ -1,0 +1,22 @@
+//! nf_tables по netlink — таблица, цепочки, множества, элементы и правила без процесса `nft` и без
+//! libnftnl (nevod#391). Один интерпретатор одной стрелки «правила → ядро»: JSON у `nft` разных
+//! версий выражает разное (у `nft` станции 25.12 нет ключа `cgroupv2` у `socket`), а текст рядом с
+//! JSON — второй интерпретатор той же стрелки.
+//!
+//! Устроено как `nflog`: [`model`] и [`batch`] — чистые (словарь и байты пачки, законы в песочнице),
+//! край с сокетом — отдельно. Образцы — `references/google-nftables` (чистый netlink, Tailscale,
+//! Cilium) и сам `nft` (как он раскладывает регистры, `netlink_linearize.c`).
+
+mod batch;
+mod expr;
+mod model;
+
+pub use batch::{framed, Doing, Framed, Message, Sent};
+pub use expr::{CtDir, Verdict};
+pub use model::{
+    Absent, Chain, Condition, Counter, Element, Family, Field, Hook, Key, Log, Nfproto, Packet,
+    Rule, Set, Table, Unbuilt, Value,
+};
+
+#[cfg(test)]
+mod laws;

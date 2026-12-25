@@ -140,7 +140,7 @@ pub(crate) fn attrs(body: &[u8]) -> Attrs<'_> {
 /// Сборка — путь ЗАПИСИ: вердикт и конфигурация очереди, а с 14.09.2026 и забвение записи conntrack
 /// (`Dump::forget`), потому под обеими фичами.
 /// `test` — чтобы законы обратимости жили в этом же модуле.
-#[cfg(any(test, feature = "nfqueue", feature = "conntrack"))]
+#[cfg(any(test, feature = "nfqueue", feature = "conntrack", feature = "nftables"))]
 pub(crate) fn tlv(kind: u16, body: &[u8]) -> Vec<u8> {
     let len = (ATTR_HDR + body.len()) as u16;
     len.to_ne_bytes()
@@ -152,7 +152,7 @@ pub(crate) fn tlv(kind: u16, body: &[u8]) -> Vec<u8> {
 }
 
 /// Вложенный атрибут — тот же TLV с объявленной вложенностью (бит снимается на чтении в [`Attrs`]).
-#[cfg(any(test, feature = "nfqueue", feature = "conntrack"))]
+#[cfg(any(test, feature = "nfqueue", feature = "conntrack", feature = "nftables"))]
 pub(crate) fn nested(kind: u16, body: &[u8]) -> Vec<u8> {
     tlv(kind | NESTED, body)
 }
