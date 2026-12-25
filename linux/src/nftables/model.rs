@@ -370,13 +370,57 @@ impl Rule {
         log: Option<Log>,
         verdict: Option<Verdict>,
     ) -> Result<Rule, Unbuilt> {
-        let socketed = conditions
-            .iter()
-            .any(|c| matches!(c, Condition::Cgroup { .. }));
         let prefix = log
             .as_ref()
             .and_then(|l| l.prefix.as_ref())
             .map_or(0, String::len);
+        let actions = log
+            .map(|l| Expr::Log {
+                group: Some(l.group),
+                prefix: l.prefix,
+            })
+            .into_iter()
+            .chain(verdict.map(Expr::Immediate))
+            .collect();
+        Rule::built(chain, conditions, prefix, actions)
+    }
+
+    /// Правило, ставящее записи бит `label` (`ct label set`) там, где сошлись условия, — на каждом
+    /// пакете, без копии (nevod#394: «разговор отправил процесс выхода» — свойство записи, а не
+    /// копии первого пакета, которая может потеряться).
+    pub fn labelling(
+        chain: &Chain,
+        conditions: Vec<Condition>,
+        label: Label,
+        verdict: Option<Verdict>,
+    ) -> Result<Rule, Unbuilt> {
+        let r = Reg::Slot(0);
+        let actions = [
+            Expr::Load {
+                dreg: r,
+                data: label.bitmap(),
+            },
+            Expr::CtSet {
+                key: CtKey::Labels,
+                sreg: r,
+            },
+        ]
+        .into_iter()
+        .chain(verdict.map(Expr::Immediate))
+        .collect();
+        Rule::built(chain, conditions, 0, actions)
+    }
+
+    /// Условия, проверенные на то, что ядро отвергло бы, — и действия за ними.
+    fn built(
+        chain: &Chain,
+        conditions: Vec<Condition>,
+        prefix: usize,
+        actions: Vec<Expr>,
+    ) -> Result<Rule, Unbuilt> {
+        let socketed = conditions
+            .iter()
+            .any(|c| matches!(c, Condition::Cgroup { .. }));
         let deepest = conditions
             .iter()
             .filter_map(|c| match c {
@@ -407,11 +451,7 @@ impl Rule {
                 program: conditions
                     .iter()
                     .flat_map(compiled)
-                    .chain(log.map(|l| Expr::Log {
-                        group: Some(l.group),
-                        prefix: l.prefix,
-                    }))
-                    .chain(verdict.map(Expr::Immediate))
+                    .chain(actions)
                     .collect(),
             }),
         }

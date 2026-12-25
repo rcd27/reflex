@@ -906,3 +906,50 @@ fn waking_writes_the_label_and_never_fires() {
     assert_ne!(Nfproto::Ipv4 as u8, Nfproto::Ipv6 as u8);
     assert_eq!(Rule::waking(&label_chain(), label).program, expected);
 }
+
+/// Метящее правило: условия, затем ровно запись метки и вердикт — без копии. Проверки ядра те же,
+/// что у копирующего: `socket cgroupv2` на forward не строится.
+#[test]
+fn a_labelling_rule_writes_the_label_after_its_conditions() {
+    let label = Label::new(101).unwrap_or_else(|| unreachable!("101 < 128"));
+    let cgroup = Condition::Cgroup { level: 2, id: 77 };
+    let rule = Rule::labelling(
+        &label_chain(),
+        vec![cgroup.clone()],
+        label,
+        Some(Verdict::Return),
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let r = Reg::Slot(0);
+    let conditions = Rule::new(&label_chain(), vec![cgroup.clone()], None, None)
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .program;
+    let expected: Vec<Expr> = conditions
+        .into_iter()
+        .chain([
+            Expr::Load {
+                dreg: r,
+                data: label.bitmap(),
+            },
+            Expr::CtSet {
+                key: super::expr::CtKey::Labels,
+                sreg: r,
+            },
+            Expr::Immediate(Verdict::Return),
+        ])
+        .collect();
+    assert_eq!(rule.program, expected);
+    let forward = Chain {
+        hook: Hook::Forward,
+        ..label_chain()
+    };
+    assert_eq!(
+        Rule::labelling(&forward, vec![cgroup], label, None),
+        Err(Unbuilt::SocketOnHook(Hook::Forward))
+    );
+    assert_eq!(
+        super::socket::needed(&[Message::Rule(rule)]),
+        vec![Need::SocketCgroup],
+        "метящее правило по cgroup требует того же ядра"
+    );
+}

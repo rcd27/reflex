@@ -8,14 +8,16 @@
 //!    кортежу ПАКЕТА записи не находит (`Gone`), по кортежу ЗАПИСИ из копии — ложится, и копии
 //!    прекращаются;
 //! 3. уборка области (`Resource::release`) снимает бит — копии снова идут;
-//! 4. путь смерти: держатель умер без уборки — бит пережил его; следующий `Labeller::open` снимает.
+//! 4. путь смерти: держатель умер без уборки — бит пережил его; следующий `Labeller::open` снимает;
+//! 5. метящее правило по cgroup (`Rule::labelling`, правило выхода невода) ставит записи своего
+//!    разговора второй бит, и уборка первого бита его не трогает.
 //!
 //! Запуск: `sudo ./ctlabel-witness` (сборка — `--features nftables,nflog`).
 
 use std::net::{Ipv4Addr, UdpSocket};
 use std::process::Command;
 
-use reflex_linux::conntrack::{Label, Labeller, Relabelled, Tuple};
+use reflex_linux::conntrack::{Dump, Label, Labeller, Relabelled, Tuple};
 use reflex_linux::nflog::{Attach, LogSocket, Taken};
 use reflex_linux::nftables::{
     Chain, Condition, CtDir, Family, Hook, Log, Message, Nfproto, Owner, Rule, Table,
@@ -31,6 +33,25 @@ const NATTED: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const REWRITTEN: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 3);
 const PLAIN_PORT: u16 = 40011;
 const NATTED_PORT: u16 = 40012;
+/// Бит «отправил выход» (у невода — `look::SENT`).
+const SENT: u8 = 101;
+
+/// cgroup v2 этого процесса: уровень пути и id (номер узла каталога).
+fn own_cgroup() -> Result<(u32, u64), String> {
+    let text = std::fs::read_to_string("/proc/self/cgroup").map_err(|e| e.to_string())?;
+    let path = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::/"))
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or("cgroup v2 не найдена")?
+        .to_owned();
+    let level = path.split('/').filter(|p| !p.is_empty()).count() as u32;
+    let id = std::fs::metadata(format!("/sys/fs/cgroup/{path}"))
+        .map(|meta| std::os::unix::fs::MetadataExt::ino(&meta))
+        .map_err(|e| e.to_string())?;
+    Ok((level, id))
+}
 
 /// Что копия сказала: порт источника, адресат в заголовке, исходный кортеж записи.
 #[derive(Debug, Clone, Copy)]
@@ -186,6 +207,20 @@ fn witness() -> Result<bool, String> {
         None,
     )
     .map_err(|e| format!("{e:?}"))?;
+    // Правило выхода невода: пакеты процесса этой cgroup — битом SENT на записи. Без `return` и
+    // после копирующего: копии свидетельств 1–4 идут как шли, бит ставится рядом.
+    let sent = Label::new(SENT).ok_or("бит")?;
+    let (level, id) = own_cgroup()?;
+    let exit = Rule::labelling(
+        &chain,
+        vec![
+            Condition::Cgroup { level, id },
+            Condition::Direction(CtDir::Original),
+        ],
+        sent,
+        None,
+    )
+    .map_err(|e| format!("{e:?}"))?;
     let owner = Owner::open()
         .and_then(|mut owner| {
             owner
@@ -198,6 +233,7 @@ fn witness() -> Result<bool, String> {
                     Message::Chain(chain.clone()),
                     Message::Rule(Rule::waking(&chain, label)),
                     Message::Rule(copying),
+                    Message::Rule(exit),
                 ])
                 .map(|()| owner)
         })
@@ -268,8 +304,22 @@ fn witness() -> Result<bool, String> {
             && counts(&recovered) == (3, 3),
     );
     let closed = reopened.release(&Exit::Completed).is_ok();
+    let plain = Dump::open()
+        .and_then(|dump| dump.views())
+        .map_err(|e| format!("снимок: {e:?}"))?
+        .into_iter()
+        .find(|view| view.tuple.is_some_and(|t| t.src_port == PLAIN_PORT))
+        .and_then(|view| view.labels);
+    println!(
+        "---- метки записи без NAT после уборки бита {}: {plain:?}",
+        label.bit()
+    );
+    let exited = verdict(
+        "правило по cgroup пометило запись своего разговора битом выхода; уборка чужого бита его не тронула",
+        plain.is_some_and(|l| l.has(sent.bit()) && !l.has(label.bit())),
+    );
     drop(owner);
-    Ok(attached && rewritten && control && stopped && swept && death && closed)
+    Ok(attached && rewritten && control && stopped && swept && death && closed && exited)
 }
 
 fn main() {
