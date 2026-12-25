@@ -10,8 +10,12 @@ pub struct Label(u8);
 const LABELS: u8 = 128;
 
 impl Label {
-    pub fn new(bit: u8) -> Option<Label> {
-        (bit < LABELS).then_some(Label(bit))
+    /// `const`: потребитель объявляет свой бит константой, и бит за пределом не собирается.
+    pub const fn new(bit: u8) -> Option<Label> {
+        match bit < LABELS {
+            true => Some(Label(bit)),
+            false => None,
+        }
     }
 
     pub fn bit(self) -> u8 {
