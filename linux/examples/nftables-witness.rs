@@ -7,7 +7,10 @@
 //! 2. `nft list` — декомпилятор самого `nft` — читает из ядра ровно эти правила: наши байты он
 //!    понимает так же, как свои;
 //! 3. чужой сокет (`nft add element`) таблицу не меняет — `EPERM`;
-//! 4. после `kill -9` держателя сокета таблицы нет — закон отката от ядра.
+//! 4. после `kill -9` держателя сокета таблицы нет — закон отката от ядра;
+//! 5. трафик через правила (nevod#393): что ядро скопировало, когда пошли настоящие датаграммы, —
+//!    cgroup совпал, `lookup` по конкатенированному ключу отсекает разговор из множества, бюджет
+//!    `ct original bytes` кончает копии; плюс пачки на тысячи элементов и сотни сообщений.
 //!
 //! Запуск: `sudo target/debug/examples/nftables-witness` (сборка — `--features nftables`).
 
@@ -151,9 +154,21 @@ fn hold() -> Result<(), String> {
         Some(Verdict::Return),
     )
     .map_err(|e| format!("{e:?}"))?;
+    // Разговор витнеса трафика «в множестве» (`traffic`): udp 127.0.0.1:40001 → 127.0.0.2:9.
+    let heard_talk = Element::of(
+        &set.key,
+        &[
+            Value::Proto(17),
+            Value::Addr(Ipv4Addr::LOCALHOST),
+            Value::Port(HEARD_PORT),
+            Value::Addr(TARGET),
+            Value::Port(TARGET_PORT),
+        ],
+    );
     let elements: Vec<Element> = [([192, 168, 2, 244], 48782), ([10, 0, 0, 1], 5000)]
         .into_iter()
         .filter_map(|(a, p)| element(&set.key, a, p))
+        .chain(heard_talk)
         .collect();
     let gone: Vec<Element> = element(&set.key, [10, 0, 0, 1], 5000).into_iter().collect();
     let mut owner = Owner::open().map_err(|e| format!("open: {e:?}"))?;
@@ -207,7 +222,11 @@ fn hold() -> Result<(), String> {
 }
 
 fn nft(args: &[&str]) -> (bool, String) {
-    Command::new("nft")
+    command("nft", args)
+}
+
+fn command(program: &str, args: &[&str]) -> (bool, String) {
+    Command::new(program)
         .args(args)
         .output()
         .map(|o| {
@@ -220,7 +239,91 @@ fn nft(args: &[&str]) -> (bool, String) {
                 ),
             )
         })
-        .unwrap_or_else(|e| (false, format!("nft: {e}")))
+        .unwrap_or_else(|e| (false, format!("{program}: {e}")))
+}
+
+/// Куда шлёт витнес трафика: адрес `lo`, где никто не слушает, — пакету хватит хука `output`.
+const TARGET: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
+const TARGET_PORT: u16 = 9;
+/// Разговор, чей кортеж держатель положил в `heard`.
+const HEARD_PORT: u16 = 40001;
+/// Разговор не из множества.
+const FRESH_PORT: u16 = 40002;
+/// Разговор, исчерпывающий бюджет копий.
+const BULK_PORT: u16 = 40003;
+const BULK: usize = 300;
+const BULK_SIZE: usize = 1000;
+
+/// Копия из группы витнеса: порт источника и префикс правила.
+fn caught(socket: &mut reflex_linux::nflog::LogSocket) -> Vec<(u16, Option<String>)> {
+    std::iter::from_fn(|| socket.recv(300).ok().filter(|taken| !taken.is_empty()))
+        .flatten()
+        .filter_map(|taken| match taken {
+            reflex_linux::nflog::Taken::Copy(framed) => {
+                let copy = framed.into_copy();
+                let header = usize::from(copy.payload.first()? & 0x0F) * 4;
+                let port = copy.payload.get(header..header + 2)?;
+                Some((u16::from_be_bytes([port[0], port[1]]), copy.prefix))
+            }
+            reflex_linux::nflog::Taken::Lost { .. } => None,
+        })
+        .collect()
+}
+
+/// Трафик через правила — терминальный эффект, а не «правило встало» (nevod#393 п. 10–11): что
+/// ядро скопировало, когда через правила пошли настоящие датаграммы.
+fn traffic() -> Result<bool, String> {
+    let mut log =
+        // 64 байта копии — заголовки IP и UDP: копии читаются после отправки, и целые пакеты
+        // переполнили бы очередь приёма — потери сделали бы счёт бюджета случайным.
+        reflex_linux::nflog::LogSocket::open(110, 64).map_err(|e| format!("nflog: {e:?}"))?;
+    let send = |port: u16, count: usize, size: usize| -> Result<(), String> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port))
+            .map_err(|e| format!("bind {port}: {e}"))?;
+        let payload = vec![0u8; size];
+        (0..count).try_for_each(|_| {
+            socket
+                .send_to(&payload, (TARGET, TARGET_PORT))
+                .map(|_| ())
+                .map_err(|e| format!("send {port}: {e}"))
+        })
+    };
+    send(HEARD_PORT, 3, 100)?;
+    send(FRESH_PORT, 3, 100)?;
+    send(BULK_PORT, BULK, BULK_SIZE)?;
+    let copies = caught(&mut log);
+    let of = |port: u16| -> Vec<Option<String>> {
+        copies
+            .iter()
+            .filter(|(p, _)| *p == port)
+            .map(|(_, prefix)| prefix.clone())
+            .collect()
+    };
+    let (heard, fresh, bulk) = (of(HEARD_PORT), of(FRESH_PORT), of(BULK_PORT));
+    println!(
+        "---- копий: из множества {}, не из множества {}, крупный {} из {BULK}",
+        heard.len(),
+        fresh.len(),
+        bulk.len()
+    );
+    let exit = Some("exit:witness".to_owned());
+    let cgroup = verdict(
+        "cgroup совпал: первый пакет разговора — копия с префиксом exit:witness",
+        fresh.first() == Some(&exit),
+    );
+    let looked = verdict(
+        "lookup: разговор из множества после первого пакета не копируется (ключ, порядок байт портов)",
+        heard == vec![exit.clone()],
+    );
+    let copied = verdict(
+        "разговор не из множества копируется целиком: 3 копии, общее правило — без префикса",
+        fresh.len() == 3 && fresh.iter().skip(1).all(Option::is_none),
+    );
+    let budget = verdict(
+        "бюджет ct original bytes: копии кончились у 214272 байт, а не на 300 датаграммах",
+        (190..=230).contains(&bulk.len()),
+    );
+    Ok(cgroup && looked && copied && budget)
 }
 
 fn verdict(what: &str, ok: bool) -> bool {
@@ -232,6 +335,12 @@ fn witness() -> Result<bool, String> {
     match unsafe { libc::unshare(libc::CLONE_NEWNET) } {
         0 => (),
         _ => return Err(format!("unshare: {}", std::io::Error::last_os_error())),
+    }
+    // В новом пространстве `lo` опущен — трафику витнеса негде идти.
+    let (up, said) = command("ip", &["link", "set", "lo", "up"]);
+    match up {
+        true => (),
+        false => return Err(format!("ip link set lo up: {said}")),
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut child = Command::new(exe)
@@ -305,14 +414,30 @@ fn witness() -> Result<bool, String> {
         "{ tcp . 1.2.3.4 . 1 . 5.6.7.8 . 2 }",
     ]);
     let refused = verdict(
-        &format!("чужой сокет таблицу не меняет ({})", said.trim()),
+        // Первая строка ответа `nft` — причина; дальше он повторяет команду и подчёркивает её `^^^`,
+        // что читается как ошибка витнеса, хотя отказ и есть свидетельство.
+        &format!(
+            "чужой сокет таблицу не меняет ({})",
+            said.lines().next().unwrap_or_default().trim()
+        ),
         !foreign,
     );
+    let carried = traffic()?;
     let killed = child.kill().is_ok() && child.wait().is_ok();
     std::thread::sleep(Duration::from_millis(200));
     let (still, _) = nft(&["list", "table", "inet", TABLE]);
     let gone = verdict("после kill -9 держателя таблицы нет", killed && !still);
-    Ok(installed && read && removed && crowded && answered && ordered && refused && gone)
+    Ok(
+        installed
+            && read
+            && removed
+            && crowded
+            && answered
+            && ordered
+            && refused
+            && carried
+            && gone,
+    )
 }
 
 fn main() {

@@ -85,7 +85,8 @@ required-features = ["certify"]
 [[example]]
 name = "nftables-witness"
 path = "examples/nftables-witness.rs"
-required-features = ["nftables"]
+# nflog — витнес пускает трафик через правила и читает копии (nevod#393 п. 10–11).
+required-features = ["nftables", "nflog"]
 
 [[example]]
 name = "nfq-engine"
