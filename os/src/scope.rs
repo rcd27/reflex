@@ -15,18 +15,30 @@
 //! | `Ok` | [`Exit::Completed`] | `Ok(value)`, а при невозвращённом — [`Fault::Dirty`] |
 //! | `Err` | [`Exit::Failed`] | [`Fault::Failed`] с причиной и невозвращённым |
 //! | паника | [`Exit::Panicked`] | [`Fault::Panicked`] с грузом паники и невозвращённым |
+//! | `Ok` при взведённой отмене | [`Exit::Cancelled`] с её причиной | как у `Ok` |
 //!
 //! Освобождение не останавливается на первой неудаче: каждое выполняется под своим
 //! `catch_unwind`, и паника в одном — строка отчёта, а не двойная паника. Чистый выход с
 //! невозвращённым — НЕ успех: человек обязан узнать, что за ним не прибрано.
 //!
+//! Нить области ([`Scope::spawn`]) — тот же слот в том же стеке: её освобождение есть `join`, и
+//! перед ним область уже взвела отмену ([`Reason::Closing`]) — нить, ждущая через [`Cancel`],
+//! просыпается, а не держит `join` вечно (nevod#392, витнес 1). Нить, кончившаяся ошибкой или
+//! паникой, взводит отмену соседям ([`Reason::Sibling`]). Нить берёт только своё (`'static`):
+//! дескриптор нити у области, человеку его не дают, и потерять его нечем.
+//!
 //! Под `panic = "abort"` паника есть смерть процесса, и прибирает ПУТЬ СМЕРТИ ресурса (журнал на
 //! диске, ядро, закрывающее дескриптор). Его у ресурса обязан обеспечить сам ресурс — область его
 //! не заменяет, она покрывает всё, что до смерти не доходит.
 
+mod cancel;
+
+pub use cancel::{Cancel, Reason, Slept, Wait};
+
 use std::any::Any;
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -58,6 +70,8 @@ pub enum Exit {
     Completed,
     Failed,
     Panicked,
+    /// Тело кончилось, но область к тому времени уже была отменена — по этой причине.
+    Cancelled(Reason),
 }
 
 /// Почему ресурс не отдан.
@@ -65,6 +79,8 @@ pub enum Exit {
 pub enum Why {
     /// Освобождение вернуло ошибку.
     Refused(Box<dyn Error + Send + Sync>),
+    /// Нить области кончила свою работу ошибкой.
+    Failed(Box<dyn Error + Send + Sync>),
     /// Освобождение запаниковало; текст паники.
     Panicked(String),
     /// Заём утёк (`mem::forget`, цикл ссылок): ресурс так и не вернулся в область. Отдать его
@@ -96,6 +112,9 @@ pub enum Fault<T, E> {
         value: T,
         unreleased: Vec<Unreleased>,
     },
+    /// Область не открылась (нет дескриптора под отмену): тело не выполнялось, взять оно ничего
+    /// не успело.
+    Unopened(io::Error),
 }
 
 impl<T, E> Fault<T, E> {
@@ -104,6 +123,7 @@ impl<T, E> Fault<T, E> {
             Fault::Failed { unreleased, .. }
             | Fault::Panicked { unreleased, .. }
             | Fault::Dirty { unreleased, .. } => unreleased,
+            Fault::Unopened(_) => &[],
         }
     }
 }
@@ -129,6 +149,7 @@ impl<T: fmt::Debug, E: fmt::Debug> fmt::Debug for Fault<T, E> {
                 .field("value", value)
                 .field("unreleased", unreleased)
                 .finish(),
+            Fault::Unopened(cause) => f.debug_tuple("Unopened").field(cause).finish(),
         }
     }
 }
@@ -141,6 +162,7 @@ impl<T: fmt::Debug, E: fmt::Debug> fmt::Debug for Fault<T, E> {
 /// Компилятор это и сказал первой редакции, где границей стояло `'scope`.
 pub struct Scope<'scope, 'env: 'scope> {
     slots: Mutex<Vec<Arc<Slot<'env>>>>,
+    cancel: Cancel,
     scope: PhantomData<&'scope mut &'scope ()>,
     env: PhantomData<&'env mut &'env ()>,
 }
@@ -161,17 +183,30 @@ pub fn scope<'env, T, E, F>(body: F) -> Result<T, Fault<T, E>>
 where
     F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> Result<T, E>,
 {
+    Cancel::new()
+        .map_err(Fault::Unopened)
+        .and_then(|cancel| opened(cancel, body))
+}
+
+fn opened<'env, T, E, F>(cancel: Cancel, body: F) -> Result<T, Fault<T, E>>
+where
+    F: for<'scope> FnOnce(&'scope Scope<'scope, 'env>) -> Result<T, E>,
+{
     let area = Scope {
         slots: Mutex::new(Vec::new()),
+        cancel,
         scope: PhantomData,
         env: PhantomData,
     };
     let outcome = catch_unwind(AssertUnwindSafe(|| body(&area)));
-    let exit = match &outcome {
-        Ok(Ok(_)) => Exit::Completed,
-        Ok(Err(_)) => Exit::Failed,
-        Err(_) => Exit::Panicked,
+    let exit = match (&outcome, area.cancel.reason()) {
+        (Err(_), _) => Exit::Panicked,
+        (Ok(Err(_)), _) => Exit::Failed,
+        (Ok(Ok(_)), Some(reason)) => Exit::Cancelled(reason),
+        (Ok(Ok(_)), None) => Exit::Completed,
     };
+    // Исход снят ДО взвода: «тело кончилось» — причина отпустить нити, а не исход тела.
+    let _first = area.cancel.raise(Reason::Closing);
     let unreleased = area.unwound(exit);
     match outcome {
         Ok(Ok(value)) if unreleased.is_empty() => Ok(value),
@@ -189,16 +224,49 @@ impl<'scope, 'env> Scope<'scope, 'env> {
     /// ресурса не даёт, и отдавать нечего; между захватом и этим вызовом нет точки, где ресурс уже
     /// есть, а области о нём не сказано.
     pub fn hold<R: Resource + 'env>(&'scope self, resource: R) -> Held<'scope, 'env, R> {
-        let slot = Arc::new(Slot {
-            name: R::NAME,
-            state: Mutex::new(State::Lent),
-        });
-        locked(&self.slots).push(Arc::clone(&slot));
         Held {
             resource: Some(resource),
-            slot,
+            slot: self.slotted(R::NAME, State::Lent),
             scope: PhantomData,
         }
+    }
+
+    /// Запустить нить области. Работа получает отмену области и обязана ждать через неё
+    /// ([`Cancel::readable`], [`Cancel::sleep`]) — иначе `join` в конце области её не дождётся
+    /// раньше, чем она кончится сама. Кончилась ошибкой или паникой — соседям взводится
+    /// [`Reason::Sibling`] с её именем.
+    pub fn spawn<F, Er>(&'scope self, name: &'static str, work: F) -> io::Result<()>
+    where
+        F: FnOnce(Cancel) -> Result<(), Er> + Send + 'static,
+        Er: Error + Send + Sync + 'static,
+    {
+        let cancel = self.cancel.clone();
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let done = catch_unwind(AssertUnwindSafe(|| work(cancel.clone())))
+                    .map_err(|payload| Why::Panicked(spoken(payload.as_ref())))
+                    .and_then(|worked| worked.map_err(|e| Why::Failed(Box::new(e))));
+                let _sibling = done.is_err().then(|| cancel.raise(Reason::Sibling(name)));
+                done
+            })
+            .map(|handle| {
+                let _slot = self.slotted(name, State::Returned(Box::new(Thread { handle })));
+            })
+    }
+
+    /// Отмена области: для своего `poll`, для моста в рантайм, для взвода телом.
+    pub fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+
+    fn slotted(&self, name: &'static str, state: State<'env>) -> Arc<Slot<'env>> {
+        let slot = Arc::new(Slot {
+            name,
+            state: Mutex::new(state),
+        });
+        locked(&self.slots).push(Arc::clone(&slot));
+        slot
     }
 
     /// Отдать всё в порядке, обратном захвату. Слоты вынимаются целиком: повторно отдать нечего.
@@ -294,7 +362,7 @@ impl Slot<'_> {
             State::Lent => Some(Why::Lost),
             State::Returned(resource) => catch_unwind(AssertUnwindSafe(|| resource.settle(&exit)))
                 .map_err(|payload| Why::Panicked(spoken(payload.as_ref())))
-                .and_then(|released| released.map_err(Why::Refused))
+                .and_then(|released| released)
                 .err(),
         };
         why.map(|why| Unreleased {
@@ -304,14 +372,28 @@ impl Slot<'_> {
     }
 }
 
-/// Ресурс со стёртым типом: слоту нужно только «отдай с таким исходом».
+/// Освобождаемое со стёртым типом: слоту нужно только «отдай с таким исходом».
 trait Releasing: Send {
-    fn settle(self: Box<Self>, exit: &Exit) -> Result<(), Box<dyn Error + Send + Sync>>;
+    fn settle(self: Box<Self>, exit: &Exit) -> Result<(), Why>;
 }
 
 impl<R: Resource> Releasing for R {
-    fn settle(self: Box<Self>, exit: &Exit) -> Result<(), Box<dyn Error + Send + Sync>> {
-        Resource::release(*self, exit).map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)
+    fn settle(self: Box<Self>, exit: &Exit) -> Result<(), Why> {
+        Resource::release(*self, exit).map_err(|e| Why::Refused(Box::new(e)))
+    }
+}
+
+/// Нить области. Отмена к её освобождению уже взведена — `join` дожидается нити, которую разбудили.
+struct Thread {
+    handle: std::thread::JoinHandle<Result<(), Why>>,
+}
+
+impl Releasing for Thread {
+    fn settle(self: Box<Self>, _: &Exit) -> Result<(), Why> {
+        self.handle
+            .join()
+            .map_err(|payload| Why::Panicked(spoken(payload.as_ref())))
+            .and_then(|done| done)
     }
 }
 

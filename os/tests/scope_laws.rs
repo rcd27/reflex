@@ -104,6 +104,7 @@ fn refusals(unreleased: &[Unreleased]) -> Vec<String> {
         .iter()
         .map(|u| match &u.why {
             Why::Refused(e) => format!("отказ: {e}"),
+            Why::Failed(e) => format!("сбой: {e}"),
             Why::Panicked(text) => format!("паника: {text}"),
             Why::Lost => format!("потерян: {}", u.name),
         })
