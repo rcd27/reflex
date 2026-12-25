@@ -7,6 +7,9 @@ license = "GPL-3.0-only"
 
 [dependencies]
 reflex-core = { path = "../core" }
+# Область ресурсов (nevod#392): замок — ресурс области. `os` без рантайма, ребро идёт от адаптера
+# к основанию, не наоборот.
+reflex-os = { path = "../os" }
 libc = "0.2"
 futures = "0.3"
 tokio = { version = "1", features = ["time", "sync", "rt", "signal", "macros"] }

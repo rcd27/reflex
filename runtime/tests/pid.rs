@@ -109,7 +109,10 @@ fn a_late_opener_and_a_new_acquirer_never_both_own() {
     let locked = unsafe { libc::flock(late.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     assert_eq!(locked, 0, "опоздавший не взял освободившийся замок");
     assert!(
-        matches!(PidGuard::acquire(path.clone()), Err(PidError::AlreadyRunning(_))),
+        matches!(
+            PidGuard::acquire(path.clone()),
+            Err(PidError::AlreadyRunning(_))
+        ),
         "два держателя одного пути"
     );
 }
@@ -209,4 +212,27 @@ fn acquire_unreadable_holder_pid_stays_unknown() {
         }
         other => panic!("ожидался занятый замок, вышло: {other}"),
     }
+}
+
+// Замок — ресурс области (nevod#392): держится, пока область жива, и отдан, когда она кончилась, —
+// на любом пути выхода. Кем обнулён файл — областью или деструктором — закон НЕ различает (мутант
+// «release пуст» выживает): путь ошибки обнуления не вызвать на живой ФС.
+#[test]
+fn a_lock_held_by_a_scope_is_given_back_on_every_path() {
+    use reflex_os::scope::{scope, Fault};
+    [false, true].into_iter().for_each(|fails| {
+        let path = temp_pid_path();
+        let outcome: Result<(), Fault<(), ()>> = scope(|s| {
+            let _lock = s.hold(PidGuard::acquire(path.clone()).map_err(|_| ())?);
+            assert!(matches!(PidGuard::live_owner(&path), Owner::Live(_)));
+            match fails {
+                false => Ok(()),
+                true => Err(()),
+            }
+        });
+        assert_eq!(outcome.is_ok(), !fails);
+        assert!(outcome.err().is_none_or(|f| f.unreleased().is_empty()));
+        assert!(matches!(PidGuard::live_owner(&path), Owner::Absent));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    });
 }

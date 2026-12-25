@@ -149,6 +149,17 @@ pub enum RevertError<E> {
     Journal(io::Error),
 }
 
+impl<E: fmt::Debug> fmt::Display for RevertError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RevertError::Restore(e) => write!(f, "возврат не удался: {e:?}"),
+            RevertError::Journal(e) => write!(f, "возвращено, но слепок не снят с диска: {e}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug> std::error::Error for RevertError<E> {}
+
 #[derive(Debug)]
 pub enum RecoverError<E> {
     Journal(io::Error),
@@ -269,6 +280,23 @@ impl<C: Revertible> Touched<'_, C> {
             .restore(self.recorded.snapshot())
             .map_err(RevertError::Restore)
             .and_then(|()| settle(&self.journal.path::<C>()).map_err(RevertError::Journal))
+    }
+}
+
+/// Тронутое — ресурс области: отдать — вернуть. В области возврат идёт в своём месте стека, с
+/// ошибкой на руках, а не в деструкторе, которому её отдать некому; `Drop` остаётся страховкой для
+/// касания вне области, и путь смерти — журнал на диске — тот же.
+impl<C> crate::scope::Resource for Touched<'_, C>
+where
+    C: Revertible + Sync,
+    C::Snapshot: Send,
+    C::Error: fmt::Debug + Send + Sync + 'static,
+{
+    const NAME: &'static str = C::NAME;
+    type Error = RevertError<C::Error>;
+
+    fn release(self, _: &crate::scope::Exit) -> Result<(), RevertError<C::Error>> {
+        self.revert()
     }
 }
 

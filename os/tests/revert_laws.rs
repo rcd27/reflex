@@ -10,8 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use reflex_os::scope::{scope, Fault, Why};
+
 use reflex_os::revert::{
-    Journal, Record, Recorded, RecoverError, Recovered, RevertError, Restore, Revertible, TouchError,
+    Journal, Record, Recorded, RecoverError, Recovered, Restore, RevertError, Revertible,
+    TouchError,
 };
 
 /// «Состояние ОС» стенда — строка в файле.
@@ -197,5 +200,73 @@ fn an_unreadable_snapshot_is_kept_as_evidence() {
         Err(RecoverError::Unreadable)
     ));
     assert!(journaled(&root), "улику не стёрли");
+    assert_eq!(state(&desk), "чужое");
+}
+
+/// Как кончается тело области с касанием.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    Ok,
+    Err,
+    Panic,
+}
+
+/// Касание внутри области (nevod#392): способность и журнал — снаружи (`'env`), касание — ресурс.
+fn touched_in_scope(desk: &Desk, journal: &Journal, ending: Ending) -> Result<(), Fault<(), ()>> {
+    scope(|s| {
+        let touched = s.hold(journal.touch(desk, &"наше".to_owned()).map_err(|_| ())?);
+        assert_eq!(state(desk), "наше");
+        touched.apply(&"наше ещё".to_owned()).map_err(|_| ())?;
+        match ending {
+            Ending::Ok => Ok(()),
+            Ending::Err => Err(()),
+            Ending::Panic => panic!("невод упал посреди работы"),
+        }
+    })
+}
+
+// Касание в области возвращается на каждом пути выхода — областью, с ошибкой на руках, — и слепок
+// снят.
+#[test]
+fn a_touch_held_by_a_scope_is_returned_on_every_path() {
+    [Ending::Ok, Ending::Err, Ending::Panic]
+        .into_iter()
+        .for_each(|ending| {
+            let (root, desk, journal) = bench(&format!("scope-{ending:?}"));
+            let outcome = touched_in_scope(&desk, &journal, ending);
+            assert!(
+                outcome.err().is_none_or(|f| f.unreleased().is_empty()),
+                "путь {ending:?}"
+            );
+            assert_eq!(state(&desk), "чужое", "путь {ending:?}");
+            assert!(!journaled(&root), "путь {ending:?}");
+        });
+}
+
+// Отказ возврата в области не теряется: назван именем способности, а слепок остаётся следующему
+// старту.
+#[test]
+fn a_refused_return_in_a_scope_is_named_and_left_for_the_next_start() {
+    let (root, desk, journal) = bench("scope-refused");
+    let outcome: Result<(), Fault<(), ()>> = scope(|s| {
+        let _touched = s.hold(journal.touch(&desk, &"наше".to_owned()).map_err(|_| ())?);
+        desk.refuse_restore.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+    match outcome {
+        Err(Fault::Dirty { unreleased, .. }) => {
+            assert_eq!(unreleased.len(), 1);
+            assert_eq!(unreleased[0].name, Desk::NAME);
+            assert!(
+                matches!(&unreleased[0].why, Why::Refused(e) if e.to_string().starts_with("возврат не удался")),
+                "{:?}",
+                unreleased[0].why
+            );
+        }
+        other => panic!("ждали Dirty: {other:?}"),
+    }
+    assert!(journaled(&root), "слепок не потерян");
+    desk.refuse_restore.store(false, Ordering::SeqCst);
+    assert_eq!(journal.recover(&desk).ok(), Some(Recovered::Restored));
     assert_eq!(state(&desk), "чужое");
 }

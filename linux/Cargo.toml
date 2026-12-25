@@ -45,6 +45,9 @@ tun = ["dep:smoltcp", "dep:spin"]
 [dependencies]
 reflex-core = { path = "../core", features = ["tls"] }
 reflex-engine = { path = "../engine" }
+# Область ресурсов (nevod#392): сокет-владелец таблиц — ресурс области. `os` без рантайма и без
+# Linux-специфики выше libc, цикла нет.
+reflex-os = { path = "../os" }
 nfq = { version = "0.2", optional = true }
 tracing = "0.1"
 futures = "0.3"

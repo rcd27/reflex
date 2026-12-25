@@ -122,6 +122,20 @@ impl Owner {
     }
 }
 
+/// Сокет-владелец — ресурс области: отдать — закрыть сокет, и ядро снимает owned-таблицы вместе с
+/// ним. Закрытие не отказывает, потому ошибка невыразима. В области таблица уходит в своём месте
+/// стека, а не там, где умерло хранившее владельца состояние (у `watch` — раньше `join` нити:
+/// nevod#392, витнес 1). Путь смерти тот же — ядро по закрытию дескриптора, и при `kill -9`.
+impl reflex_os::scope::Resource for Owner {
+    const NAME: &'static str = "таблица nf_tables";
+    type Error = std::convert::Infallible;
+
+    fn release(self, _: &reflex_os::scope::Exit) -> Result<(), std::convert::Infallible> {
+        drop(self.fd);
+        Ok(())
+    }
+}
+
 /// Одно чтение сокета.
 enum Portion {
     Bytes(Vec<u8>),
