@@ -16,8 +16,8 @@ mod support;
 pub use batch::{framed, judged, Doing, Framed, Message, Refusal, Removal, Sent};
 pub use expr::{CtDir, Verdict};
 pub use model::{
-    Absent, Chain, Condition, Counter, Element, Family, Field, Hook, Key, Log, Nfproto, Packet,
-    Rule, Set, Table, Unbuilt, Value,
+    Absent, Chain, Condition, Counter, Element, Family, Field, Hook, Key, Label, Log, Nfproto,
+    Packet, Rule, Set, Table, Unbuilt, Value,
 };
 pub use socket::{NftError, Owner, Unknown};
 pub use support::{cgroup_ids, kernel, supports, Kernel, Need, Unsupported};

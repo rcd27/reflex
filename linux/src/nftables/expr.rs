@@ -49,6 +49,9 @@ pub(crate) enum MetaKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CtKey {
     Direction = 1,
+    /// Битовая карта меток записи (`ct label`), 16 байт — порядок по ядру и google/nftables
+    /// `expr/ct.go`.
+    Labels = 13,
     Packets = 14,
     Bytes = 15,
 }
@@ -145,6 +148,24 @@ pub(crate) enum Expr {
         prefix: Option<String>,
     },
     Immediate(Verdict),
+    /// `(регистр & mask) ^ xor` — так `nft` проверяет бит: маска оставляет его, сравнение с нулём
+    /// судит (google/nftables `expr/bitwise.go`).
+    Bitwise {
+        sreg: Reg,
+        dreg: Reg,
+        mask: Vec<u8>,
+        xor: Vec<u8>,
+    },
+    /// Данные в регистр (`immediate` с `NFTA_IMMEDIATE_DATA`, не вердикт).
+    Load {
+        dreg: Reg,
+        data: Vec<u8>,
+    },
+    /// Регистр — в поле записи conntrack (`ct … set`, `NFTA_CT_SREG`).
+    CtSet {
+        key: CtKey,
+        sreg: Reg,
+    },
 }
 
 fn be32(kind: u16, value: u32) -> Vec<u8> {
@@ -174,6 +195,9 @@ impl Expr {
             Expr::Cgroup { .. } => "socket",
             Expr::Log { .. } => "log",
             Expr::Immediate(_) => "immediate",
+            Expr::Bitwise { .. } => "bitwise",
+            Expr::Load { .. } => "immediate",
+            Expr::CtSet { .. } => "ct",
         }
     }
 
@@ -246,6 +270,21 @@ impl Expr {
                 prefix.as_deref().map(|p| string(2, p)).unwrap_or_default(),
             ]
             .concat(),
+            Expr::Bitwise {
+                sreg,
+                dreg,
+                mask,
+                xor,
+            } => [
+                be32(1, sreg.code()),
+                be32(2, dreg.code()),
+                be32(3, mask.len() as u32),
+                value(4, mask),
+                value(5, xor),
+            ]
+            .concat(),
+            Expr::Load { dreg, data } => [be32(1, dreg.code()), value(2, data)].concat(),
+            Expr::CtSet { key, sreg } => [be32(2, *key as u32), be32(4, sreg.code())].concat(),
             Expr::Immediate(verdict) => [
                 be32(1, Reg::Verdict.code()),
                 nested(

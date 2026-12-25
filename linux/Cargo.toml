@@ -83,6 +83,12 @@ required-features = ["certify"]
 # объяснять словами: `detect → filter → action → inject` без единого ручного индекса в байты.
 # Пример, а не тест: ему нужны живое ядро и права, то есть УСТРОЙСТВО.
 [[example]]
+name = "ctlabel-rnd"
+path = "examples/ctlabel-rnd.rs"
+# Опыт nevod#394: метка записи conntrack из userspace против правила «бита нет».
+required-features = ["nftables", "nflog"]
+
+[[example]]
 name = "nftables-witness"
 path = "examples/nftables-witness.rs"
 # nflog — витнес пускает трафик через правила и читает копии (nevod#393 п. 10–11).

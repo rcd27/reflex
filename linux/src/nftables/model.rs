@@ -241,6 +241,40 @@ pub enum Nfproto {
     Ipv6 = 10,
 }
 
+/// Бит метки записи conntrack (`ct label`). Меток у ядра 128 (`NF_CT_LABELS_MAX_SIZE` — 16 байт);
+/// бит за пределом не строится.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Label(u8);
+
+/// Сколько битов меток держит запись.
+const LABELS: u8 = 128;
+
+impl Label {
+    pub fn new(bit: u8) -> Option<Label> {
+        (bit < LABELS).then_some(Label(bit))
+    }
+
+    pub fn bit(self) -> u8 {
+        self.0
+    }
+
+    /// Карта меток с одним этим битом — как её держит ядро: массив `unsigned long` в порядке
+    /// хоста (`nf_conn_labels`). Потому словами `usize`, а не побайтно: на big-endian роутере
+    /// (MIPS) бит лёг бы не в тот байт. Та же карта уходит и в правило, и в `CTA_LABELS`.
+    pub fn bitmap(self) -> Vec<u8> {
+        let width = usize::BITS as usize;
+        let words = usize::from(LABELS) / width;
+        let at = usize::from(self.0);
+        (0..words)
+            .map(|word| match word == at / width {
+                true => 1usize << (at % width),
+                false => 0,
+            })
+            .flat_map(usize::to_ne_bytes)
+            .collect()
+    }
+}
+
 /// Счётчик записи conntrack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Counter {
@@ -266,6 +300,10 @@ pub enum Condition {
         level: u32,
         id: u64,
     },
+    /// На записи conntrack этого бита метки нет. Метится сама запись, а не кортеж: NAT не
+    /// разводит ключ и сверку, переиспользованный кортеж — новая запись без бита (nevod#394, по
+    /// разведке: suricata и zapret метят запись, b4 — кортеж того же пакета).
+    Unlabeled(Label),
 }
 
 /// Журнал ядра.
@@ -315,7 +353,8 @@ fn familied(family: Family, conditions: &[Condition]) -> bool {
         Condition::Nfproto(_)
         | Condition::Direction(_)
         | Condition::Counted { .. }
-        | Condition::Cgroup { .. } => false,
+        | Condition::Cgroup { .. }
+        | Condition::Unlabeled(_) => false,
     };
     let first_v4_read = conditions.iter().position(reads_v4);
     let guarded = conditions
@@ -329,6 +368,34 @@ fn familied(family: Family, conditions: &[Condition]) -> bool {
 }
 
 impl Rule {
+    /// Правило, будящее метки conntrack в пространстве, — и никогда не срабатывающее (пакет не
+    /// бывает IPv4 и IPv6 сразу). Опыт nevod#394: чтение `ct label` в правиле места под метки не
+    /// даёт, и ctnetlink отвечал на метку `ENOSPC` даже новой записи. Гипотеза — счётчик
+    /// «метки используются» поднимает только ЗАПИСЬ метки (`ct label set`), и записи, рождённые
+    /// после неё, несут место под метки. Проверяется опытом `ctlabel-rnd`.
+    pub fn waking(chain: &Chain, label: Label) -> Rule {
+        let r = Reg::Slot(0);
+        Rule {
+            family: chain.family,
+            table: chain.table.clone(),
+            chain: chain.name.clone(),
+            program: [Nfproto::Ipv4, Nfproto::Ipv6]
+                .into_iter()
+                .flat_map(|family| compiled(&Condition::Nfproto(family)))
+                .chain([
+                    Expr::Load {
+                        dreg: r,
+                        data: label.bitmap(),
+                    },
+                    Expr::CtSet {
+                        key: CtKey::Labels,
+                        sreg: r,
+                    },
+                ])
+                .collect(),
+        }
+    }
+
     pub fn new(
         chain: &Chain,
         conditions: Vec<Condition>,
@@ -349,7 +416,8 @@ impl Rule {
                 Condition::Nfproto(_)
                 | Condition::Direction(_)
                 | Condition::Counted { .. }
-                | Condition::Absent(_) => None,
+                | Condition::Absent(_)
+                | Condition::Unlabeled(_) => None,
             })
             .max()
             .unwrap_or(0);
@@ -456,5 +524,23 @@ fn compiled(condition: &Condition) -> Vec<Expr> {
             },
             eq(id.to_ne_bytes().to_vec()),
         ],
+        Condition::Unlabeled(label) => {
+            let mask = label.bitmap();
+            let zero = vec![0u8; mask.len()];
+            vec![
+                Expr::Ct {
+                    key: CtKey::Labels,
+                    dir: None,
+                    dreg: r,
+                },
+                Expr::Bitwise {
+                    sreg: r,
+                    dreg: r,
+                    xor: zero.clone(),
+                    mask,
+                },
+                eq(zero),
+            ]
+        }
     }
 }
