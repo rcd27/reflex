@@ -16,6 +16,7 @@ const NFULA_MARK: u16 = 2;
 const NFULA_IFINDEX_INDEV: u16 = 4;
 const NFULA_IFINDEX_OUTDEV: u16 = 5;
 const NFULA_PAYLOAD: u16 = 9;
+const NFULA_PREFIX: u16 = 10;
 const NFULA_UID: u16 = 11;
 const NFULA_SEQ: u16 = 12;
 const NFULA_GID: u16 = 14;
@@ -79,6 +80,10 @@ pub struct Copy {
     /// Начало пакета от IP-заголовка, не длиннее заказанного `copy_range`.
     pub payload: Vec<u8>,
     pub ct: Option<CtView>,
+    /// Префикс правила, снявшего копию (`log prefix "…"`, `NFULA_PREFIX`): так правило говорит, ЧТО
+    /// оно узнало в пакете — например, что пакет отправил процесс выхода (`socket cgroupv2`), чего
+    /// сама копия не несёт.
+    pub prefix: Option<String>,
 }
 
 /// Копия вместе с сообщением ядра, из которого разобрана: `nfgenmsg` и атрибуты — ровно кадр
@@ -215,8 +220,19 @@ fn copy_of(body: &[u8]) -> Copy {
         mark: None,
         payload: Vec::new(),
         ct: None,
+        prefix: None,
     };
     attrs(body).fold(empty, |copy, (kind, value)| match kind {
+        // Строка ядра с завершающим нулём; не UTF-8 — не наш префикс.
+        NFULA_PREFIX => Copy {
+            prefix: value
+                .split(|byte| *byte == 0)
+                .next()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+            ..copy
+        },
         NFULA_PACKET_HDR => Copy {
             hook: value.get(2).copied().map(Hook::of),
             ..copy
@@ -352,8 +368,23 @@ mod tests {
                 mark: None,
                 payload: vec![0x45, 0, 0, 40],
                 ct: None,
+                prefix: None,
             }]
         );
+    }
+
+    /// Префикс правила едет с копией: ядро кладёт строку с завершающим нулём (`log prefix`).
+    #[test]
+    fn a_copy_carries_the_prefix_of_its_rule() {
+        let buffer = kernel_copy(&[
+            (NFULA_PACKET_HDR, packet_hdr(3)),
+            (NFULA_PREFIX, b"exit:privoxy\0".to_vec()),
+            (NFULA_PAYLOAD, vec![0x45, 0, 0, 40]),
+        ]);
+        let copies = copies_of(logged_of(&buffer));
+        assert_eq!(copies[0].prefix.as_deref(), Some("exit:privoxy"));
+        let bare = kernel_copy(&[(NFULA_PACKET_HDR, packet_hdr(3))]);
+        assert_eq!(copies_of(logged_of(&bare))[0].prefix, None);
     }
 
     /// Пересланный пакет: сокета нет, есть входной интерфейс — так виден сервис из другого
