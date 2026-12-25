@@ -90,6 +90,12 @@ path = "examples/ctlabel-rnd.rs"
 required-features = ["nftables", "nflog"]
 
 [[example]]
+name = "ctlabel-witness"
+path = "examples/ctlabel-witness.rs"
+# nevod#394: метка записи останавливает копии и после DNAT, уборка и путь смерти её снимают.
+required-features = ["nftables", "nflog"]
+
+[[example]]
 name = "nftables-witness"
 path = "examples/nftables-witness.rs"
 # nflog — витнес пускает трафик через правила и читает копии (nevod#393 п. 10–11).

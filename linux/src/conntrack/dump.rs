@@ -1,7 +1,7 @@
 //! Сокет к ctnetlink. Всё IO — здесь, и только здесь. Мутация буфера неизбежна на границе
 //! системного вызова и заперта в ней: разбор того, что легло, живёт в `wire` и мутации не знает.
 
-use super::label::Label;
+use super::label::{bearing, Label};
 use super::wire::{chunk_of, views_chunk_of, Chunk, CtView, Entry, Tuple};
 use crate::netlink::{errno, nested, tlv};
 use libc::{c_int, c_void, close, recv, send, socket, AF_NETLINK, SOCK_RAW};
@@ -43,6 +43,81 @@ pub enum DumpError {
 
 pub struct Dump {
     fd: c_int,
+}
+
+/// Метки записей — ресурс области (nevod#394): бит уходит вместе с тем, кто его ставил. Учёта
+/// меченых нет — своё узнаётся по биту в снимке ([`bearing`]), и потому уборке нечего терять.
+///
+/// Путь смерти: при `kill -9` бит остаётся на живых записях, пока они не кончатся сами, — его
+/// снимает следующий [`Labeller::open`], до первой метки.
+pub struct Labeller {
+    dump: Dump,
+    label: Label,
+}
+
+/// Уборка меток не удалась: снимок не снялся, или часть записей бит не отдала — сколько и первый
+/// отказ ядра.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unswept {
+    Dump(DumpError),
+    Kept { count: usize, first: DumpError },
+}
+
+impl std::fmt::Display for Unswept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unswept::Dump(e) => write!(f, "снимок conntrack не снялся: {e:?}"),
+            Unswept::Kept { count, first } => {
+                write!(
+                    f,
+                    "метку не отдали записей: {count}; первый отказ: {first:?}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Unswept {}
+
+impl Labeller {
+    /// Открыть дверь меток бита `label` и снять его с записей, где он остался от прошлой жизни.
+    pub fn open(label: Label) -> Result<Labeller, Unswept> {
+        let labeller = Dump::open()
+            .map(|dump| Labeller { dump, label })
+            .map_err(Unswept::Dump)?;
+        labeller.swept().map(|()| labeller)
+    }
+
+    /// Поставить бит записи.
+    pub fn label(&self, tuple: &Tuple) -> Result<Relabelled, DumpError> {
+        self.dump.label(tuple, self.label)
+    }
+
+    /// Снять бит со всех записей, что его несут. Запись, кончившаяся между снимком и снятием
+    /// (`Gone`), — не отказ: бита на ней больше нет.
+    fn swept(&self) -> Result<(), Unswept> {
+        let views = self.dump.views().map_err(Unswept::Dump)?;
+        let refused: Vec<DumpError> = bearing(&views, self.label)
+            .iter()
+            .filter_map(|tuple| self.dump.unlabel(tuple, self.label).err())
+            .collect();
+        match refused.first() {
+            None => Ok(()),
+            Some(first) => Err(Unswept::Kept {
+                count: refused.len(),
+                first: *first,
+            }),
+        }
+    }
+}
+
+impl reflex_os::scope::Resource for Labeller {
+    const NAME: &'static str = "метки conntrack";
+    type Error = Unswept;
+
+    fn release(self, _: &reflex_os::scope::Exit) -> Result<(), Unswept> {
+        self.swept()
+    }
 }
 
 fn request(seq: u32, family: u8) -> [u8; REQUEST_LEN as usize] {
