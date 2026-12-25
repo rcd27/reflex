@@ -7,9 +7,9 @@
 //! nftables,nflog`. Это опыт, а не витнес: печатает, что видит, и говорит вывод.
 
 use std::net::{Ipv4Addr, UdpSocket};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::process::Command;
 
+use reflex_linux::conntrack::{Dump, Relabelled, Tuple};
 use reflex_linux::nflog::{LogSocket, Taken};
 use reflex_linux::nftables::{
     Chain, Condition, CtDir, Family, Hook, Label, Log, Message, Nfproto, Owner, Rule, Table,
@@ -62,86 +62,18 @@ fn count(of: &[u16], port: u16) -> usize {
     of.iter().filter(|p| **p == port).count()
 }
 
-fn attr(kind: u16, payload: &[u8]) -> Vec<u8> {
-    let len = 4 + payload.len();
-    let pad = (4 - len % 4) % 4;
-    (len as u16)
-        .to_ne_bytes()
-        .into_iter()
-        .chain(kind.to_ne_bytes())
-        .chain(payload.iter().copied())
-        .chain(std::iter::repeat_n(0, pad))
-        .collect()
-}
-
-fn nested(kind: u16, inner: &[u8]) -> Vec<u8> {
-    attr(kind | 0x8000, inner)
-}
-
-/// Пометить запись udp 127.0.0.1:`port` → 127.0.0.2:9 битом `label`. Ответ ядра — errno (0 — да).
-fn labelled(port: u16, label: Label) -> Result<i32, String> {
-    // Номера атрибутов — ядро (`enum ctattr_*`) и b4 `src/ctnl/message.go`.
-    let tuple = nested(
-        1, // CTA_TUPLE_ORIG
-        &[
-            nested(
-                1, // CTA_TUPLE_IP
-                &[
-                    attr(1, &Ipv4Addr::LOCALHOST.octets()), // CTA_IP_V4_SRC
-                    attr(2, &TARGET.octets()),              // CTA_IP_V4_DST
-                ]
-                .concat(),
-            ),
-            nested(
-                2, // CTA_TUPLE_PROTO
-                &[
-                    attr(1, &[17]),               // CTA_PROTO_NUM
-                    attr(2, &port.to_be_bytes()), // CTA_PROTO_SRC_PORT
-                    attr(3, &9u16.to_be_bytes()), // CTA_PROTO_DST_PORT
-                ]
-                .concat(),
-            ),
-        ]
-        .concat(),
-    );
-    let bitmap = label.bitmap();
-    let body: Vec<u8> = [2u8, 0, 0, 0] // nfgenmsg: AF_INET
-        .into_iter()
-        .chain(tuple)
-        .chain(attr(22, &bitmap)) // CTA_LABELS
-        .chain(attr(23, &bitmap)) // CTA_LABELS_MASK
-        .collect();
-    let kind: u16 = 1 << 8; // NFNL_SUBSYS_CTNETLINK << 8 | IPCTNL_MSG_CT_NEW
-    let flags: u16 = 0x1 | 0x4; // NLM_F_REQUEST | NLM_F_ACK, без NLM_F_CREATE — обновить
-    let message: Vec<u8> = ((16 + body.len()) as u32)
-        .to_ne_bytes()
-        .into_iter()
-        .chain(kind.to_ne_bytes())
-        .chain(flags.to_ne_bytes())
-        .chain(1u32.to_ne_bytes())
-        .chain(0u32.to_ne_bytes())
-        .chain(body)
-        .collect();
-    let raw = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 12) };
-    match raw < 0 {
-        true => return Err(format!("socket: {}", std::io::Error::last_os_error())),
-        false => (),
-    }
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let sent = unsafe { libc::send(fd.as_raw_fd(), message.as_ptr().cast(), message.len(), 0) };
-    match sent < 0 {
-        true => return Err(format!("send: {}", std::io::Error::last_os_error())),
-        false => (),
-    }
-    let buffer = [0u8; 4096];
-    let mut reply = buffer;
-    let got = unsafe { libc::recv(fd.as_raw_fd(), reply.as_mut_ptr().cast(), reply.len(), 0) };
-    match got >= 20 {
-        true => Ok(-i32::from_ne_bytes([
-            reply[16], reply[17], reply[18], reply[19],
-        ])),
-        false => Err(format!("recv: {got}")),
-    }
+/// Пометить запись udp 127.0.0.1:`port` → 127.0.0.2:9 битом `label` — дверью примитива.
+fn labelled(port: u16, label: Label) -> Result<Relabelled, String> {
+    let tuple = Tuple {
+        src: u32::from(Ipv4Addr::LOCALHOST),
+        dst: u32::from(TARGET),
+        src_port: port,
+        dst_port: 9,
+        proto: 17,
+    };
+    Dump::open()
+        .and_then(|dump| dump.label(&tuple, label))
+        .map_err(|e| format!("ctnetlink: {e:?}"))
 }
 
 fn experiment() -> Result<(), String> {
@@ -214,14 +146,10 @@ fn experiment() -> Result<(), String> {
         count(&before, LATE)
     );
 
-    let errno = |code: i32| match code {
-        0 => "принято".to_owned(),
-        code => format!("отказ: {}", std::io::Error::from_raw_os_error(code)),
-    };
     let late_said = labelled(LATE, label)?;
     let early_said = labelled(EARLY, label)?;
-    println!("метка позднему: {}", errno(late_said));
-    println!("метка раннему: {}", errno(early_said));
+    println!("метка позднему: {late_said:?}");
+    println!("метка раннему: {early_said:?}");
 
     sent(&early, 3)?;
     sent(&late, 3)?;
@@ -231,14 +159,15 @@ fn experiment() -> Result<(), String> {
     println!(
         "ВЫВОД: поздний — {}; ранний — {}",
         match (late_said, late_after) {
-            (0, 0) => "метка встала, копии прекратились",
-            (0, _) => "ядро приняло метку, а копии идут — правило не видит бит",
-            (_, _) => "ядро метку не приняло",
+            (Relabelled::Done, 0) => "метка встала, копии прекратились",
+            (Relabelled::Done, _) => "ядро приняло метку, а копии идут — правило не видит бит",
+            (Relabelled::Roomless | Relabelled::Gone, _) => "ядро метку не приняло",
         },
         match (early_said, early_after) {
-            (0, 0) => "метка встала, копии прекратились (риск не подтвердился)",
-            (0, _) => "ядро приняло метку, а копии идут",
-            (_, _) => "ядро метку не приняло — риск подтвердился, копии до бюджета",
+            (Relabelled::Done, 0) => "метка встала, копии прекратились (риск не подтвердился)",
+            (Relabelled::Done, _) => "ядро приняло метку, а копии идут",
+            (Relabelled::Roomless | Relabelled::Gone, _) =>
+                "ядро метку не приняло — риск подтвердился, копии до бюджета",
         }
     );
     Ok(())

@@ -1,14 +1,18 @@
 //! Сокет к ctnetlink. Всё IO — здесь, и только здесь. Мутация буфера неизбежна на границе
 //! системного вызова и заперта в ней: разбор того, что легло, живёт в `wire` и мутации не знает.
 
+use super::label::Label;
 use super::wire::{chunk_of, views_chunk_of, Chunk, CtView, Entry, Tuple};
 use crate::netlink::{errno, nested, tlv};
 use libc::{c_int, c_void, close, recv, send, socket, AF_NETLINK, SOCK_RAW};
 
 const NETLINK_NETFILTER: c_int = 12;
 const NFNL_SUBSYS_CTNETLINK: u16 = 1;
+const IPCTNL_MSG_CT_NEW: u16 = 0;
 const IPCTNL_MSG_CT_GET: u16 = 1;
 const IPCTNL_MSG_CT_DELETE: u16 = 2;
+const CTA_LABELS: u16 = 22;
+const CTA_LABELS_MASK: u16 = 23;
 const NLM_F_REQUEST: u16 = 0x001;
 const NLM_F_ACK: u16 = 0x004;
 const CTA_TUPLE_ORIG: u16 = 1;
@@ -56,9 +60,9 @@ fn request(seq: u32, family: u8) -> [u8; REQUEST_LEN as usize] {
     ]
 }
 
-/// Просьба забыть запись по её исходной четвёрке. Ядро ищет запись ровно по `CTA_TUPLE_ORIG`, так
-/// что просьба не может задеть соседний разговор того же адреса.
-fn forgetting(seq: u32, tuple: &Tuple) -> Vec<u8> {
+/// Исходная четвёрка записи (`CTA_TUPLE_ORIG`) — по ней ядро ищет запись, так что просьба о ней
+/// не может задеть соседний разговор того же адреса.
+fn orig_of(tuple: &Tuple) -> Vec<u8> {
     let ends: Vec<u8> = tlv(CTA_IP_V4_SRC, &tuple.src.to_be_bytes())
         .into_iter()
         .chain(tlv(CTA_IP_V4_DST, &tuple.dst.to_be_bytes()))
@@ -68,15 +72,19 @@ fn forgetting(seq: u32, tuple: &Tuple) -> Vec<u8> {
         .chain(tlv(CTA_PROTO_SRC_PORT, &tuple.src_port.to_be_bytes()))
         .chain(tlv(CTA_PROTO_DST_PORT, &tuple.dst_port.to_be_bytes()))
         .collect();
-    let orig = nested(
+    nested(
         CTA_TUPLE_ORIG,
         &nested(CTA_TUPLE_IP, &ends)
             .into_iter()
             .chain(nested(CTA_TUPLE_PROTO, &ports))
             .collect::<Vec<u8>>(),
-    );
-    let len = (crate::netlink::HDR + 4 + orig.len()) as u32;
-    let kind = (NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_DELETE;
+    )
+}
+
+/// Просьба о записи IPv4 с подтверждением: заголовок, `nfgenmsg`, атрибуты.
+fn asking(seq: u32, message: u16, attrs: Vec<u8>) -> Vec<u8> {
+    let len = (crate::netlink::HDR + 4 + attrs.len()) as u32;
+    let kind = (NFNL_SUBSYS_CTNETLINK << 8) | message;
     len.to_ne_bytes()
         .into_iter()
         .chain(kind.to_ne_bytes())
@@ -84,8 +92,66 @@ fn forgetting(seq: u32, tuple: &Tuple) -> Vec<u8> {
         .chain(seq.to_ne_bytes())
         .chain(0u32.to_ne_bytes())
         .chain([AF_INET_FAMILY, 0, 0, 0])
-        .chain(orig)
+        .chain(attrs)
         .collect()
+}
+
+/// Просьба забыть запись по её исходной четвёрке.
+fn forgetting(seq: u32, tuple: &Tuple) -> Vec<u8> {
+    asking(seq, IPCTNL_MSG_CT_DELETE, orig_of(tuple))
+}
+
+/// Просьба переписать в записи биты `mask` значением `bits` (ядро: `(old & !mask) | bits`). Без
+/// `NLM_F_CREATE` — только существующая запись: с ним ядро завело бы новую по одной четвёрке, без
+/// ответа и счёта, и метка легла бы на пустышку.
+fn relabelling(seq: u32, tuple: &Tuple, bits: &[u8], mask: &[u8]) -> Vec<u8> {
+    asking(
+        seq,
+        IPCTNL_MSG_CT_NEW,
+        orig_of(tuple)
+            .into_iter()
+            .chain(tlv(CTA_LABELS, bits))
+            .chain(tlv(CTA_LABELS_MASK, mask))
+            .collect(),
+    )
+}
+
+/// Поставить бит: маска — ровно он, прочие биты записи не трогаются.
+fn labelling(seq: u32, tuple: &Tuple, label: Label) -> Vec<u8> {
+    let bit = label.bitmap();
+    relabelling(seq, tuple, &bit, &bit)
+}
+
+/// Снять бит: нули под маской из него одного.
+fn unlabelling(seq: u32, tuple: &Tuple, label: Label) -> Vec<u8> {
+    let bit = label.bitmap();
+    relabelling(seq, tuple, &vec![0u8; bit.len()], &bit)
+}
+
+/// Чем кончилась смена метки, кроме поломки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Relabelled {
+    Done,
+    /// У записи нет места под метки (`ENOSPC`): ядро прикрепляет его при РОЖДЕНИИ записи и только
+    /// если в пространстве уже есть правило, пишущее `ct label` (`nftables::Rule::waking`). Запись,
+    /// рождённая раньше, метку не примет никогда — опыт `ctlabel-rnd`, nevod#394.
+    Roomless,
+    /// Записи нет (`ENOENT`): разговор истёк или его не было.
+    Gone,
+}
+
+const ENOSPC: i32 = 28;
+const ENOENT: i32 = 2;
+
+/// Ответ ядра на смену метки — исходом. Два отказа — свойства записи, а не поломки, и зовущий
+/// решает о них по имени.
+fn relabelled(answer: Result<(), DumpError>) -> Result<Relabelled, DumpError> {
+    match answer {
+        Ok(()) => Ok(Relabelled::Done),
+        Err(DumpError::Kernel(code)) if code == -ENOSPC => Ok(Relabelled::Roomless),
+        Err(DumpError::Kernel(code)) if code == -ENOENT => Ok(Relabelled::Gone),
+        Err(other) => Err(other),
+    }
 }
 
 impl Dump {
@@ -93,7 +159,20 @@ impl Dump {
     /// `Kernel(-2)` значит «записи уже нет», и зовущему решать, беда ли это (обычно нет: запись
     /// успела истечь сама).
     pub fn forget(&self, tuple: &Tuple) -> Result<(), DumpError> {
-        let asked = forgetting(2, tuple);
+        self.acked(&forgetting(2, tuple))
+    }
+
+    /// Поставить записи бит `label`; прочие биты записи не трогаются.
+    pub fn label(&self, tuple: &Tuple, label: Label) -> Result<Relabelled, DumpError> {
+        relabelled(self.acked(&labelling(3, tuple, label)))
+    }
+
+    /// Снять с записи бит `label`; прочие биты записи не трогаются.
+    pub fn unlabel(&self, tuple: &Tuple, label: Label) -> Result<Relabelled, DumpError> {
+        relabelled(self.acked(&unlabelling(4, tuple, label)))
+    }
+
+    fn acked(&self, asked: &[u8]) -> Result<(), DumpError> {
         match unsafe { send(self.fd, asked.as_ptr() as *const c_void, asked.len(), 0) } {
             below if below < 0 => Err(DumpError::Send(errno())),
             _sent => self.drain(Vec::new(), chunk_of).map(|_nothing| ()),
@@ -179,6 +258,164 @@ mod tests {
         assert_eq!(
             view_of(&asked[crate::netlink::HDR + 4..]).tuple,
             Some(tuple)
+        );
+    }
+
+    fn b4_tuple() -> Tuple {
+        Tuple {
+            src: u32::from(std::net::Ipv4Addr::new(10, 0, 1, 2)),
+            dst: u32::from(std::net::Ipv4Addr::new(203, 0, 113, 10)),
+            src_port: 40000,
+            dst_port: 443,
+            proto: 17,
+        }
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .filter_map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+            .collect()
+    }
+
+    /// Атрибут верхнего уровня `kind` тела просьбы (после заголовка и `nfgenmsg`).
+    fn attribute(asked: &[u8], kind: u16) -> Option<Vec<u8>> {
+        crate::netlink::attrs(&asked[crate::netlink::HDR + 4..])
+            .find(|(found, _)| *found == kind)
+            .map(|(_, value)| value.to_vec())
+    }
+
+    /// ВТОРОЙ ОРАКУЛ, чужой реализацией: золотые байты `references/b4/src/ctnl/message_test.go`
+    /// (`TestDeleteMessageGoldenBytes`, IPv4 original) — `nfgenmsg` и `CTA_TUPLE_ORIG` байт в байт.
+    /// Заголовки атрибутов у b4 записаны для little-endian хоста.
+    #[cfg(target_endian = "little")]
+    #[test]
+    fn the_tuple_matches_b4_byte_for_byte() {
+        let b4 = hex(concat!(
+            "02000000",
+            "34000180",
+            "14000180",
+            "080001000a000102",
+            "08000200cb00710a",
+            "1c000280",
+            "0500010011000000",
+            "060002009c400000",
+            "0600030001bb0000",
+        ));
+        let asked = forgetting(1, &b4_tuple());
+        assert_eq!(asked[crate::netlink::HDR..], b4[..]);
+        let relabel = relabelling(1, &b4_tuple(), &[0; 16], &[0; 16]);
+        assert_eq!(
+            relabel[crate::netlink::HDR..crate::netlink::HDR + b4.len()],
+            b4[..],
+            "смена метки ищет запись тем же кортежем"
+        );
+    }
+
+    /// Смена метки — `IPCTNL_MSG_CT_NEW` БЕЗ `NLM_F_CREATE`: обновление существующей записи, не
+    /// заведение новой.
+    #[test]
+    fn a_relabel_updates_and_never_creates() {
+        let label = Label::new(100).unwrap_or_else(|| unreachable!("100 < 128"));
+        let asked = unlabelling(5, &b4_tuple(), label);
+        let flags = crate::netlink::u16_at(&asked, 6).unwrap_or_default();
+        assert_eq!(
+            crate::netlink::u16_at(&asked, 4),
+            Some((NFNL_SUBSYS_CTNETLINK << 8) | IPCTNL_MSG_CT_NEW)
+        );
+        assert_eq!(flags & 0x400, 0, "NLM_F_CREATE");
+        assert_eq!(flags, NLM_F_REQUEST | NLM_F_ACK);
+        assert_eq!(
+            crate::netlink::u32_at(&asked, 0).map(|len| len as usize),
+            Some(asked.len())
+        );
+        assert_eq!(
+            view_of(&asked[crate::netlink::HDR + 4..]).tuple,
+            Some(b4_tuple())
+        );
+    }
+
+    /// Карта как слова `usize` хоста — так её держит ядро.
+    fn words(map: &[u8]) -> Vec<usize> {
+        map.chunks(std::mem::size_of::<usize>())
+            .filter_map(|word| word.try_into().ok().map(usize::from_ne_bytes))
+            .collect()
+    }
+
+    /// Ядро (`nf_connlabels_replace`): `(old & !mask) | bits` пословно.
+    fn applied(old: &[usize], asked: &[u8]) -> Vec<usize> {
+        let bits = words(&attribute(asked, CTA_LABELS).unwrap_or_default());
+        let mask = words(&attribute(asked, CTA_LABELS_MASK).unwrap_or_default());
+        old.iter()
+            .zip(bits.iter().zip(&mask))
+            .map(|(old, (bits, mask))| (old & !mask) | bits)
+            .collect()
+    }
+
+    /// ЗАКОН СТРУКТУРЫ НА ПРОВОДЕ: поставить бит — бит стоит, снять — не стоит, и ни в одном
+    /// случае соседние биты записи не меняются (их держат чужие правила и сам невод — другим
+    /// битом). Проверяется на каждом бите и на заполненной и пустой карте.
+    #[test]
+    fn a_relabel_touches_exactly_its_bit() {
+        let width = usize::BITS as usize;
+        let full = vec![usize::MAX; 128 / width];
+        let empty = vec![0usize; 128 / width];
+        (0..128u8).filter_map(Label::new).for_each(|label| {
+            let set = labelling(1, &b4_tuple(), label);
+            let cleared = unlabelling(1, &b4_tuple(), label);
+            let at = usize::from(label.bit());
+            let only = |word: usize| match word == at / width {
+                true => 1usize << (at % width),
+                false => 0,
+            };
+            let expected_set: Vec<usize> = (0..empty.len()).map(only).collect();
+            let expected_cleared: Vec<usize> = (0..full.len()).map(|w| !only(w)).collect();
+            assert_eq!(applied(&empty, &set), expected_set, "поставить {at}");
+            assert_eq!(applied(&full, &set), full, "поставить {at} на полной");
+            assert_eq!(applied(&full, &cleared), expected_cleared, "снять {at}");
+            assert_eq!(applied(&empty, &cleared), empty, "снять {at} на пустой");
+        });
+    }
+
+    /// Карта, которую уносит просьба, читается нашим же разбором дампа ровно в этот бит: ставящий
+    /// и читающий понимают одни байты одинаково.
+    #[test]
+    fn the_labelled_bit_reads_back_as_itself() {
+        (0..128u8).filter_map(Label::new).for_each(|label| {
+            let asked = labelling(1, &b4_tuple(), label);
+            let labels = view_of(&asked[crate::netlink::HDR + 4..]).labels;
+            assert!(
+                labels.is_some_and(|l| l.has(label.bit())),
+                "{}",
+                label.bit()
+            );
+            assert!(
+                (0..128u8)
+                    .filter(|other| *other != label.bit())
+                    .all(|other| labels.is_some_and(|l| !l.has(other))),
+                "только {}",
+                label.bit()
+            );
+        });
+        assert_eq!(Label::new(128), None);
+    }
+
+    /// Два отказа ядра — свойства записи и приходят исходом; прочие остаются поломкой.
+    #[test]
+    fn a_refusal_of_the_entry_is_an_outcome() {
+        assert_eq!(relabelled(Ok(())), Ok(Relabelled::Done));
+        assert_eq!(
+            relabelled(Err(DumpError::Kernel(-28))),
+            Ok(Relabelled::Roomless)
+        );
+        assert_eq!(relabelled(Err(DumpError::Kernel(-2))), Ok(Relabelled::Gone));
+        assert_eq!(
+            relabelled(Err(DumpError::Kernel(-1))),
+            Err(DumpError::Kernel(-1))
+        );
+        assert_eq!(
+            relabelled(Err(DumpError::Send(28))),
+            Err(DumpError::Send(28))
         );
     }
 }

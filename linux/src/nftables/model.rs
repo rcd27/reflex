@@ -9,6 +9,8 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use super::expr::{Base, CmpOp, CtDir, CtKey, Expr, MetaKey, Reg, Verdict};
+/// Бит метки — свойство записи conntrack, правило его лишь читает и будит.
+pub use crate::conntrack::Label;
 
 /// Семейство таблицы (`NFPROTO_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,40 +241,6 @@ impl Absent {
 pub enum Nfproto {
     Ipv4 = 2,
     Ipv6 = 10,
-}
-
-/// Бит метки записи conntrack (`ct label`). Меток у ядра 128 (`NF_CT_LABELS_MAX_SIZE` — 16 байт);
-/// бит за пределом не строится.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Label(u8);
-
-/// Сколько битов меток держит запись.
-const LABELS: u8 = 128;
-
-impl Label {
-    pub fn new(bit: u8) -> Option<Label> {
-        (bit < LABELS).then_some(Label(bit))
-    }
-
-    pub fn bit(self) -> u8 {
-        self.0
-    }
-
-    /// Карта меток с одним этим битом — как её держит ядро: массив `unsigned long` в порядке
-    /// хоста (`nf_conn_labels`). Потому словами `usize`, а не побайтно: на big-endian роутере
-    /// (MIPS) бит лёг бы не в тот байт. Та же карта уходит и в правило, и в `CTA_LABELS`.
-    pub fn bitmap(self) -> Vec<u8> {
-        let width = usize::BITS as usize;
-        let words = usize::from(LABELS) / width;
-        let at = usize::from(self.0);
-        (0..words)
-            .map(|word| match word == at / width {
-                true => 1usize << (at % width),
-                false => 0,
-            })
-            .flat_map(usize::to_ne_bytes)
-            .collect()
-    }
 }
 
 /// Счётчик записи conntrack.

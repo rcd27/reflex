@@ -726,3 +726,183 @@ fn only_own_refusals_mean_not_applied() {
         NftError::Unsettled(Unknown::Unclear(vec![foreign, silent]))
     );
 }
+
+/// Ключ выражения `ct` (`NFTA_CT_KEY`) заменён в дереве: живых эталонов `ct label` у google нет,
+/// и сверяется всё, КРОМЕ ключа, — остальные байты выражения тем самым живые.
+fn ct_rekeyed(nodes: Vec<Node>, from: u32, to: u32) -> Vec<Node> {
+    let is_ct = |children: &[Node]| {
+        children
+            .iter()
+            .any(|n| *n == Node::Leaf(1, b"ct\0".to_vec()))
+    };
+    nodes
+        .into_iter()
+        .map(|n| match n {
+            Node::Nest(1, children) if is_ct(&children) => Node::Nest(
+                1,
+                children
+                    .into_iter()
+                    .map(|c| match c {
+                        Node::Nest(2, data) => Node::Nest(
+                            2,
+                            data.into_iter()
+                                .map(|d| match d {
+                                    Node::Leaf(2, key) if key == from.to_be_bytes() => {
+                                        Node::Leaf(2, to.to_be_bytes().to_vec())
+                                    }
+                                    other => other,
+                                })
+                                .collect(),
+                        ),
+                        other => other,
+                    })
+                    .collect(),
+            ),
+            other => other,
+        })
+        .collect()
+}
+
+fn same_rekeyed(ours: &[u8], live: &[u8], from: u32) -> bool {
+    let theirs = canonical(ct_rekeyed(tree(live), from, 13));
+    let ours = canonical(tree(ours));
+    !ours.is_empty() && ours == theirs
+}
+
+/// Оракул 1 (`TestCtSet`, `ct mark set 1`): загрузка в регистр и запись в поле записи — те же
+/// байты, что у `Rule::waking`, кроме ключа (`mark` 3 → `label` 13).
+#[test]
+fn a_ct_write_matches_live_nft_but_for_the_key() {
+    let r = Reg::Slot(0);
+    let ours: Vec<u8> = [
+        Expr::Load {
+            dreg: r,
+            data: 1u32.to_ne_bytes().to_vec(),
+        },
+        Expr::CtSet {
+            key: super::expr::CtKey::Labels,
+            sreg: r,
+        },
+    ]
+    .iter()
+    .flat_map(Expr::encoded)
+    .collect();
+    let live = b"\x02\x00\x00\x00\x0b\x00\x01\x00\x66\x69\x6c\x74\x65\x72\x00\x00\x0c\x00\x02\x00\x66\x6f\x72\x77\x61\x72\x64\x00\x08\x00\x09\x00\x00\x00\x00\x01\x50\x00\x04\x80\x2c\x00\x01\x80\x0e\x00\x01\x00\x69\x6d\x6d\x65\x64\x69\x61\x74\x65\x00\x00\x00\x18\x00\x02\x80\x08\x00\x01\x00\x00\x00\x00\x01\x0c\x00\x02\x80\x08\x00\x01\x00\x01\x00\x00\x00\x20\x00\x01\x80\x07\x00\x01\x00\x63\x74\x00\x00\x14\x00\x02\x80\x08\x00\x02\x00\x00\x00\x00\x03\x08\x00\x04\x00\x00\x00\x00\x01";
+    assert!(same_rekeyed(&ours, &attribute(live, 4), 3));
+    assert!(!same(&ours, &attribute(live, 4)), "ключ различается");
+}
+
+/// Оракул 1 (`TestCtStat`, `ct state established,related accept`): проверка бита — загрузка поля,
+/// маска, сравнение с нулём — те же байты, что у `Condition::Unlabeled`, кроме ключа (`state` 0).
+#[test]
+fn a_ct_bit_test_matches_live_nft_but_for_the_key() {
+    let r = Reg::Slot(0);
+    let ours: Vec<u8> = [
+        Expr::Ct {
+            key: super::expr::CtKey::Labels,
+            dir: None,
+            dreg: r,
+        },
+        Expr::Bitwise {
+            sreg: r,
+            dreg: r,
+            mask: 6u32.to_ne_bytes().to_vec(),
+            xor: vec![0; 4],
+        },
+        Expr::Cmp {
+            sreg: r,
+            op: CmpOp::Neq,
+            data: vec![0; 4],
+        },
+        Expr::Immediate(Verdict::Accept),
+    ]
+    .iter()
+    .flat_map(Expr::encoded)
+    .collect();
+    let live = b"\x02\x00\x00\x00\x0b\x00\x01\x00\x66\x69\x6c\x74\x65\x72\x00\x00\x0b\x00\x02\x00\x6f\x75\x74\x70\x75\x74\x00\x00\x08\x00\x09\x00\x00\x00\x00\x01\xc4\x00\x04\x80\x20\x00\x01\x80\x07\x00\x01\x00\x63\x74\x00\x00\x14\x00\x02\x80\x08\x00\x02\x00\x00\x00\x00\x00\x08\x00\x01\x00\x00\x00\x00\x01\x44\x00\x01\x80\x0c\x00\x01\x00\x62\x69\x74\x77\x69\x73\x65\x00\x34\x00\x02\x80\x08\x00\x01\x00\x00\x00\x00\x01\x08\x00\x02\x00\x00\x00\x00\x01\x08\x00\x03\x00\x00\x00\x00\x04\x0c\x00\x04\x80\x08\x00\x01\x00\x06\x00\x00\x00\x0c\x00\x05\x80\x08\x00\x01\x00\x00\x00\x00\x00\x2c\x00\x01\x80\x08\x00\x01\x00\x63\x6d\x70\x00\x20\x00\x02\x80\x08\x00\x01\x00\x00\x00\x00\x01\x08\x00\x02\x00\x00\x00\x00\x01\x0c\x00\x03\x80\x08\x00\x01\x00\x00\x00\x00\x00\x30\x00\x01\x80\x0e\x00\x01\x00\x69\x6d\x6d\x65\x64\x69\x61\x74\x65\x00\x00\x00\x1c\x00\x02\x80\x08\x00\x01\x00\x00\x00\x00\x00\x10\x00\x02\x80\x0c\x00\x02\x80\x08\x00\x01\x00\x00\x00\x00\x01";
+    assert!(same_rekeyed(&ours, &attribute(live, 4), 0));
+}
+
+fn label_chain() -> Chain {
+    Chain {
+        family: Family::Inet,
+        table: "nevod".into(),
+        name: "look-out".into(),
+        hook: Hook::Output,
+        priority: -150,
+    }
+}
+
+/// Оракул 2 (раскладка `nft`, `netlink_gen_flagcmp`): `ct label != L` — маска бита и РАВЕНСТВО
+/// нулю; без отрицания было бы «не равно». Метка запрошена той же картой, что ставит ctnetlink.
+#[test]
+fn unlabeled_is_the_negated_bit_test() {
+    let label = Label::new(100).unwrap_or_else(|| unreachable!("100 < 128"));
+    let rule = Rule::new(
+        &label_chain(),
+        vec![Condition::Unlabeled(label)],
+        None,
+        None,
+    )
+    .unwrap_or_else(|e| panic!("{e:?}"));
+    let r = Reg::Slot(0);
+    assert_eq!(
+        rule.program,
+        vec![
+            Expr::Ct {
+                key: super::expr::CtKey::Labels,
+                dir: None,
+                dreg: r,
+            },
+            Expr::Bitwise {
+                sreg: r,
+                dreg: r,
+                mask: label.bitmap(),
+                xor: vec![0; 16],
+            },
+            Expr::Cmp {
+                sreg: r,
+                op: CmpOp::Eq,
+                data: vec![0; 16],
+            },
+        ]
+    );
+}
+
+/// Будильник меток пишет `ct label` и НЕ СРАБАТЫВАЕТ НИКОГДА: запись предварена двумя
+/// взаимоисключающими проверками семейства пакета. Сработай он — метил бы всякий разговор, и
+/// правило «бита нет» замолчало бы для всех (nevod#394).
+#[test]
+fn waking_writes_the_label_and_never_fires() {
+    let label = Label::new(100).unwrap_or_else(|| unreachable!("100 < 128"));
+    let r = Reg::Slot(0);
+    let family = |value: u8| {
+        [
+            Expr::Meta {
+                key: MetaKey::Nfproto,
+                dreg: r,
+            },
+            Expr::Cmp {
+                sreg: r,
+                op: CmpOp::Eq,
+                data: vec![value],
+            },
+        ]
+    };
+    let expected: Vec<Expr> = family(Nfproto::Ipv4 as u8)
+        .into_iter()
+        .chain(family(Nfproto::Ipv6 as u8))
+        .chain([
+            Expr::Load {
+                dreg: r,
+                data: label.bitmap(),
+            },
+            Expr::CtSet {
+                key: super::expr::CtKey::Labels,
+                sreg: r,
+            },
+        ])
+        .collect();
+    assert_ne!(Nfproto::Ipv4 as u8, Nfproto::Ipv6 as u8);
+    assert_eq!(Rule::waking(&label_chain(), label).program, expected);
+}

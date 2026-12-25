@@ -5,15 +5,20 @@
 //!
 //! И СОБЫТИЯМИ: рождение, первый ответ и смерть разговора приходят подписчику сами — дамп
 //! раз в N секунд короткий разговор пропускает целиком и моментов не знает.
+//!
+//! И МЕТКОЙ ([`Label`]): бит записи, который ставит и снимает [`Dump::label`], а читает правило
+//! nf_tables, — так разговор, о котором всё уже узнано, перестаёт копироваться (nevod#394).
 
 mod dump;
 mod edge;
 mod events;
+mod label;
 mod wire;
 
-pub use dump::{Dump, DumpError};
+pub use dump::{Dump, DumpError, Relabelled};
 pub use edge::{CtEdge, TimeoutBase};
 pub use events::Events;
+pub use label::Label;
 pub use wire::{
     chunk_of, entry_of, events_of, view_of, views_chunk_of, Chunk, Counts, CtDst, CtEnds, CtEvent,
     CtKind, CtTcp, CtView, Entry, Tuple,
