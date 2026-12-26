@@ -372,6 +372,53 @@ mod tests {
         footprint(&program)
     }
 
+    /// Записи модулей, которые недосчитывались. Семантика — по исходникам ядра:
+    /// - `MARK` ревизии 2 — `mark = (mark & ~mask) ^ value` (`mark_tg`): пишет и разряды значения
+    ///   вне маски;
+    /// - `socket` ревизии 3 с `XT_SOCKET_RESTORESKMARK` — `skb->mark = sk->sk_mark`
+    ///   (`socket_mt4_v1_v2_v3`); без флага — условие;
+    /// - `SET` ревизии 3 — `--map-mark` пишет метку из ipset (`set_target_v3`);
+    /// - `NFQUEUE` и голый `queue` — вердикт несёт и метки записи (`CTA_LABELS`);
+    /// - `immediate` с вердиктом очереди (`-j QUEUE` iptables-nft) — как `queue`.
+    #[test]
+    fn marks_written_beside_the_mask_and_by_side_effect_are_counted() {
+        let word = u128::from(u32::MAX);
+        let info = |mark: u32, mask: u32| -> Vec<u8> {
+            mark.to_ne_bytes()
+                .into_iter()
+                .chain(mask.to_ne_bytes())
+                .collect()
+        };
+        let xmark = footprint_of(&[module("target", "MARK", 2, &info(0x100, 0x1))]);
+        assert_eq!(xmark.of(Word::Mark).write, 0x101, "--set-xmark 0x100/0x1");
+        let restores = footprint_of(&[module("match", "socket", 3, &[1 << 2])]);
+        assert_eq!(restores.of(Word::Mark).write, word, "--restore-skmark");
+        let transparent = footprint_of(&[module("match", "socket", 3, &[1])]);
+        assert_eq!(transparent, Footprint::default(), "--transparent — условие");
+        let mapped = footprint_of(&[module("target", "SET", 3, &[0; 20])]);
+        assert_eq!(mapped.of(Word::Mark).write, word, "SET --map-mark");
+        let nfqueue = footprint_of(&[module("target", "NFQUEUE", 3, &[0; 8])]);
+        assert_eq!(
+            nfqueue.of(Word::Labels).write,
+            u128::MAX,
+            "вердикт с метками"
+        );
+        // `immediate`: регистр вердикта (0), вердикт `NF_QUEUE` в очередь 7 с обходом.
+        let verdict = nested(
+            2,
+            &nested(2, &tlv(1, &((7u32 << 16) | 0x8000 | 3).to_be_bytes())),
+        );
+        let queued = footprint_of(&[nested(
+            NFTA_LIST_ELEM,
+            &[
+                tlv(1, b"immediate\0"),
+                nested(2, &[tlv(1, &0u32.to_be_bytes()), verdict].concat()),
+            ]
+            .concat(),
+        )]);
+        assert_eq!(queued.of(Word::Mark).write, word, "-j QUEUE");
+    }
+
     /// Модули iptables трогают метку сами, мимо регистров (найдено холодным прогоном станции
     /// 26.12: 234 правила, «занято — ничего» при tailscale, чьи правила маршрутизации смотрят на
     /// `0xff0000`). `MARK` ревизии 2 и `mark` ревизии 1 — своим срезом из `xt_mark_*info*`;

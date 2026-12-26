@@ -129,8 +129,9 @@ impl Footprint {
 enum Held {
     /// Данные правила.
     Const(Vec<u8>),
-    /// Значение слова, в котором уцелели разряды `kept` (прочие маска обнулила либо xor заменил).
-    Derived { word: Word, kept: u128 },
+    /// Значение слова: разряды `kept` уцелели как были; разряды `mixed` от слова зависят, но собой
+    /// уже не являются (xor перевернул, перестановка байтов увела); прочие маска обнулила.
+    Derived { word: Word, kept: u128, mixed: u128 },
     /// Неизвестно что: не из слова — либо разбор не знает.
     Unknown,
 }
@@ -164,20 +165,34 @@ fn got(regs: &Regs, reg: Reg, len: usize) -> Held {
 
 /// Всё, что лежит в регистрах от слов, — прочитано: так судится выражение, которого разбор не знает.
 fn read_all(footprint: Footprint, regs: &Regs) -> Footprint {
-    regs.values().fold(footprint, |f, (_, held)| match held {
-        Held::Derived { word, kept } => f.read(*word, *kept),
-        Held::Const(_) | Held::Unknown => f,
-    })
+    regs.values()
+        .fold(footprint, |f, (_, held)| consulted(f, held))
 }
 
-/// Записано значение `held` в слово `word`: из того же слова — переписаны разряды, которые не
-/// уцелели; константа — для карты меток только её поднятые разряды (ядро меток не снимает), для
+/// Значение пошло в условие или в чужое слово: прочитано всё, от чего оно зависит.
+fn consulted(footprint: Footprint, held: &Held) -> Footprint {
+    match held {
+        Held::Derived { word, kept, mixed } => footprint.read(*word, kept | mixed),
+        Held::Const(_) | Held::Unknown => footprint,
+    }
+}
+
+/// Значение `held` записано в слово `word`. Из того же слова: переписаны разряды, которые не
+/// уцелели собой (перевёрнутый xor — тоже: `x ^= 1` пишет разряд 0, а чтением его не считает и
+/// закон — переворот входа меняет только его же). Из другого слова: переписано всё слово, источник
+/// прочитан. Константа — для карты меток только её поднятые разряды (ядро меток не снимает), для
 /// меток — всё слово; неизвестное — всё слово.
-fn written(word: Word, held: &Held) -> u128 {
+fn set(footprint: Footprint, word: Word, held: &Held) -> Footprint {
     match (word, held) {
-        (_any, Held::Derived { word: from, kept }) if *from == word => word.all() & !kept,
-        (Word::Labels, Held::Const(data)) => Word::Labels.bits(data),
-        (_any, Held::Derived { .. } | Held::Const(_) | Held::Unknown) => word.all(),
+        (
+            _any,
+            Held::Derived {
+                word: from, kept, ..
+            },
+        ) if *from == word => footprint.wrote(word, word.all() & !kept),
+        (Word::Labels, Held::Const(data)) => footprint.wrote(word, Word::Labels.bits(data)),
+        (_any, Held::Derived { .. }) => consulted(footprint, held).wrote(word, word.all()),
+        (_any, Held::Const(_) | Held::Unknown) => footprint.wrote(word, word.all()),
     }
 }
 
@@ -206,6 +221,7 @@ fn loaded(word: Option<Word>) -> (usize, Held) {
             Held::Derived {
                 word,
                 kept: word.all(),
+                mixed: 0,
             },
         ),
         None => (8, Held::Unknown),
@@ -214,8 +230,9 @@ fn loaded(word: Option<Word>) -> (usize, Held) {
 
 /// Выражения nf_tables, которых словарь не разбирает, но которые меток заведомо не касаются: ни
 /// ключа метки, ни передачи пакета программе. Их след — только регистры. Прочие незнакомые могут
-/// тронуть метку сами, мимо регистров (`queue` отдаёт пакет программе, а та ставит метку
-/// вердиктом) — их след взят всеми словами.
+/// тронуть метку сами, мимо регистров (`queue` отдаёт пакет программе, а та ставит метки
+/// вердиктом) — их след взят всеми словами. `immediate` с вердиктом очереди (`-j QUEUE` у
+/// iptables-nft) разбор отдаёт как `queue`, а не как тихое `immediate`.
 const QUIET: &[&str] = &[
     "payload",
     "lookup",
@@ -313,6 +330,9 @@ const QUIET_XT: &[&str] = &[
 
 const WORDS: [Word; 3] = [Word::Mark, Word::CtMark, Word::Labels];
 
+/// `xt_socket.h`: флаг ревизии 3 — восстановить метку пакета из метки сокета.
+const XT_SOCKET_RESTORESKMARK: u8 = 1 << 2;
+
 /// Касание слов целиком — чтением и записью.
 fn everything(words: &[Word]) -> Footprint {
     words.iter().fold(Footprint::default(), |f, word| {
@@ -380,9 +400,13 @@ fn implicit_xt(module: &Xt) -> Footprint {
             xt_mask(&module.info).unwrap_or(whole(Word::Mark)),
         ),
         (Side::Match, "mark", _older) => Footprint::default().read(Word::Mark, whole(Word::Mark)),
+        // `mark = (mark & ~mask) ^ value` (`mark_tg`): переписаны разряды маски и разряды значения
+        // вне неё — `--set-xmark 0x100/0x1` меняет и разряд 8.
         (Side::Target, "MARK", 2) => Footprint::default().wrote(
             Word::Mark,
-            xt_mask(&module.info).unwrap_or(whole(Word::Mark)),
+            u32_at(&module.info, 0)
+                .zip(xt_mask(&module.info))
+                .map_or(whole(Word::Mark), |(value, mask)| u128::from(value) | mask),
         ),
         (Side::Target, "MARK", _older) => Footprint::default().wrote(Word::Mark, whole(Word::Mark)),
         (Side::Match, "connmark", 1) => Footprint::default().read(
@@ -396,7 +420,24 @@ fn implicit_xt(module: &Xt) -> Footprint {
         (Side::Target, "CONNMARK", rev) => {
             connmark(&module.info, rev).unwrap_or_else(|| everything(&[Word::Mark, Word::CtMark]))
         }
-        (Side::Target, "NFQUEUE", _rev) => everything(&[Word::Mark, Word::CtMark]),
+        // Вердикт очереди несёт и метки записи (`CTA_LABELS` в `NFQA_CT`).
+        (Side::Target, "NFQUEUE", _rev) => everything(&WORDS),
+        // `socket --restore-skmark` (ревизия 3, флаг `XT_SOCKET_RESTORESKMARK`) — условие, которое
+        // пишет метку пакета меткой сокета: так схемы TPROXY возвращают метку ответам.
+        (Side::Match, "socket", rev) if rev >= 3 => {
+            match module
+                .info
+                .first()
+                .is_some_and(|flags| flags & XT_SOCKET_RESTORESKMARK == 0)
+            {
+                true => Footprint::default(),
+                false => Footprint::default().wrote(Word::Mark, whole(Word::Mark)),
+            }
+        }
+        // `SET` ревизии 3 умеет `--map-mark` — метку пакета из ipset; разбирать флаги не берёмся.
+        (Side::Target, "SET", rev) if rev >= 3 => {
+            Footprint::default().wrote(Word::Mark, whole(Word::Mark))
+        }
         (Side::Target, "TPROXY", _rev) => Footprint::default().wrote(Word::Mark, whole(Word::Mark)),
         (_side, name, _rev) if QUIET_XT.contains(&name) => Footprint::default(),
         (_side, _unknown, _rev) => everything(&WORDS),
@@ -409,7 +450,7 @@ fn stepped((footprint, regs): (Footprint, Regs), read: &Read) -> (Footprint, Reg
         Read::Xt(module) => (footprint.and(&implicit_xt(module)), regs),
         Read::Unknown(name) => {
             let implicit = match (name.as_str(), QUIET.contains(&name.as_str())) {
-                ("queue", _quiet) => everything(&[Word::Mark, Word::CtMark]),
+                ("queue", _quiet) => everything(&WORDS),
                 (_name, true) => Footprint::default(),
                 (_name, false) => everything(&WORDS),
             };
@@ -435,10 +476,16 @@ fn stepped((footprint, regs): (Footprint, Regs), read: &Read) -> (Footprint, Reg
                 xor,
             } => {
                 let result = match got(&regs, *sreg, mask.len()) {
-                    Held::Derived { word, kept } => Held::Derived {
-                        word,
-                        kept: kept & word.bits(mask),
-                    },
+                    // `(x & mask) ^ xor`: разряд под маской и xor перевернулся — от слова он
+                    // зависит, но собой больше не является.
+                    Held::Derived { word, kept, mixed } => {
+                        let (masked, flipped) = (word.bits(mask), word.bits(xor));
+                        Held::Derived {
+                            word,
+                            kept: kept & masked & !flipped,
+                            mixed: (mixed & masked) | (kept & masked & flipped),
+                        }
+                    }
                     Held::Const(c) => Held::Const(
                         c.iter()
                             .zip(mask)
@@ -453,19 +500,15 @@ fn stepped((footprint, regs): (Footprint, Regs), read: &Read) -> (Footprint, Reg
             Expr::Cmp { sreg, data, .. }
             | Expr::Range {
                 sreg, from: data, ..
-            } => {
-                let footprint = match got(&regs, *sreg, data.len()) {
-                    Held::Derived { word, kept } => footprint.read(word, kept),
-                    Held::Const(_) | Held::Unknown => footprint,
-                };
-                (footprint, regs)
-            }
-            // Перестановка байтов уводит разряды на чужие места: прочитанным считается всё слово.
+            } => (consulted(footprint, &got(&regs, *sreg, data.len())), regs),
+            // Перестановка байтов уводит разряды на чужие места: ни один собой не остаётся, все
+            // от слова зависят.
             Expr::Hton { reg, len } => {
                 let held = match got(&regs, *reg, *len as usize) {
-                    Held::Derived { word, .. } => Held::Derived {
+                    Held::Derived { word, kept, mixed } => Held::Derived {
                         word,
-                        kept: word.all(),
+                        kept: 0,
+                        mixed: kept | mixed,
                     },
                     Held::Const(_) | Held::Unknown => Held::Unknown,
                 };
@@ -478,10 +521,7 @@ fn stepped((footprint, regs): (Footprint, Regs), read: &Read) -> (Footprint, Reg
             }
             Expr::Cgroup { dreg, .. } => (footprint, put(regs, *dreg, 8, Held::Unknown)),
             Expr::MetaSet { key, sreg } => match word_of_meta(*key) {
-                Some(word) => {
-                    let bits = written(word, &got(&regs, *sreg, 4));
-                    (footprint.wrote(word, bits), regs)
-                }
+                Some(word) => (set(footprint, word, &got(&regs, *sreg, 4)), regs),
                 None => (footprint, regs),
             },
             Expr::CtSet { key, sreg } => match word_of_ct(*key) {
@@ -490,8 +530,7 @@ fn stepped((footprint, regs): (Footprint, Regs), read: &Read) -> (Footprint, Reg
                         Word::Labels => 16,
                         Word::Mark | Word::CtMark => 4,
                     };
-                    let bits = written(word, &got(&regs, *sreg, len));
-                    (footprint.wrote(word, bits), regs)
+                    (set(footprint, word, &got(&regs, *sreg, len)), regs)
                 }
                 None => (footprint, regs),
             },

@@ -536,8 +536,29 @@ pub(crate) fn decoded(element: &[u8]) -> Read {
         "target" => xt(Side::Target, &data),
         _not_iptables => None,
     };
-    match module {
-        Some(module) => Read::Xt(module),
-        None => known(&name, &data).map_or(Read::Unknown(name), Read::Known),
+    match (module, known(&name, &data)) {
+        (Some(module), _known) => Read::Xt(module),
+        (None, Some(expr)) => Read::Known(expr),
+        // Вердикт очереди в `immediate` (`-j QUEUE` у iptables-nft) отдаёт пакет программе, как
+        // выражение `queue`: судить его тихим `immediate` значило бы недосчитать след.
+        (None, None) => match name.as_str() == "immediate" && queued(&data) {
+            true => Read::Unknown("queue".to_owned()),
+            false => Read::Unknown(name),
+        },
     }
 }
+
+/// Вердикт `immediate` — очередь: `NF_QUEUE` в младшем байте кода (старшие — номер и флаги).
+fn queued(attrs: &[(u16, &[u8])]) -> bool {
+    attrs
+        .iter()
+        .find(|(k, _)| *k == 2)
+        .and_then(|(_, v)| crate::netlink::attrs(v).find(|(k, _)| *k == NFTA_DATA_VERDICT))
+        .and_then(|(_, v)| crate::netlink::attrs(v).find(|(k, _)| *k == NFTA_VERDICT_CODE))
+        .and_then(|(_, code)| crate::netlink::be32_at(code, 0))
+        .is_some_and(|code| code & NF_VERDICT_MASK == NF_QUEUE)
+}
+
+/// `netfilter.h`: вердикт очереди и маска вердикта в коде.
+const NF_QUEUE: u32 = 3;
+const NF_VERDICT_MASK: u32 = 0xff;

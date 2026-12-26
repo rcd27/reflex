@@ -690,22 +690,30 @@ mod tests {
     }
 
     /// СЛЕД ПРОТИВ МОДЕЛИ МАШИНЫ (`footprint`): след — не мнение о правиле, а следствие его
-    /// исполнения. Разряд метки вне `W` исполнение не меняет; разряд вне `R` не меняет ничего, кроме
-    /// себя самого. На правилах, какими метки пишут и читают чужие инструменты: чтение разряда 30
-    /// (zapret), запись младшего байта поверх прочих, запись словом.
+    /// исполнения. По обоим словам-меткам (`mark`, `ct mark`): разряд вне `W` исполнение не меняет;
+    /// разряд вне `R` не меняет ничего, кроме себя самого. На правилах, какими метки пишут и читают
+    /// чужие инструменты: чтение разряда 30 (zapret), запись младшего байта поверх прочих, запись
+    /// словом, переворот разряда xor поверх маски, перенос марки записи в метку пакета.
     #[test]
     fn the_footprint_is_what_the_kernel_does() {
         use super::super::footprint::{own, Word};
-        let bits = [0u8, 7, 8, 30, 31];
-        let marks = domain(
-            &bits
+        let bits = [0u8, 1, 8, 30];
+        let words: [(Word, fn(u8) -> Field); 2] =
+            [(Word::Mark, Field::Mark), (Word::CtMark, Field::CtMark)];
+        let packets = domain(
+            &words
                 .iter()
-                .map(|b| (Field::Mark(*b), vec![0, 1]))
+                .flat_map(|(_, field)| bits.iter().map(move |b| (field(*b), vec![0, 1])))
                 .chain([(Field::Verdict, vec![CONTINUE])])
                 .collect::<Vec<_>>(),
         );
         let mark = Expr::Meta {
             key: MetaKey::Mark,
+            dreg: Reg::Slot(0),
+        };
+        let ct_mark = Expr::Ct {
+            key: CtKey::Mark,
+            dir: None,
             dreg: Reg::Slot(0),
         };
         let masked = |mask: u32, xor: u32| Expr::Bitwise {
@@ -717,6 +725,14 @@ mod tests {
         let set = Expr::MetaSet {
             key: MetaKey::Mark,
             sreg: Reg::Slot(0),
+        };
+        let ct_set = Expr::CtSet {
+            key: CtKey::Mark,
+            sreg: Reg::Slot(0),
+        };
+        let constant = |value: u32| Expr::Load {
+            dreg: Reg::Slot(0),
+            data: value.to_ne_bytes().to_vec(),
         };
         let programs = [
             vec![
@@ -730,55 +746,76 @@ mod tests {
                 Expr::Immediate(Verdict::Accept),
             ],
             vec![mark.clone(), masked(0xffff_ff00, 0x6e), set.clone()],
+            vec![constant(0x6e), set.clone()],
+            // `meta mark set mark xor 1`, `meta mark set mark and 0xff xor 1`.
+            vec![mark.clone(), masked(u32::MAX, 1), set.clone()],
+            // `meta mark xor 1 == 0 accept`: условие по перевёрнутому разряду его читает.
             vec![
-                Expr::Load {
-                    dreg: Reg::Slot(0),
-                    data: 0x6eu32.to_ne_bytes().to_vec(),
+                mark.clone(),
+                masked(u32::MAX, 1),
+                Expr::Cmp {
+                    sreg: Reg::Slot(0),
+                    op: CmpOp::Eq,
+                    data: 0u32.to_ne_bytes().to_vec(),
                 },
-                set,
+                Expr::Immediate(Verdict::Accept),
             ],
+            vec![mark, masked(0xff, 1), set.clone()],
+            // `ct mark set ct mark xor 1`, `ct mark set 5`.
+            vec![ct_mark.clone(), masked(u32::MAX, 1), ct_set.clone()],
+            vec![constant(5), ct_set],
+            // `meta mark set ct mark`: марка записи читается, метка пакета пишется словом.
+            vec![ct_mark, set],
         ];
-        let without = |histories: &BTreeSet<History>, bit: u8| -> BTreeSet<Packet> {
+        let flipped = |packet: &Packet, field: Field| -> Packet {
+            packet
+                .iter()
+                .map(|(f, v)| match *f == field {
+                    true => (*f, 1 - v),
+                    false => (*f, *v),
+                })
+                .collect()
+        };
+        let without = |histories: &BTreeSet<History>, field: Field| -> BTreeSet<Packet> {
             histories
                 .iter()
                 .map(|h| {
                     current(h)
                         .into_iter()
-                        .filter(|(f, _)| *f != Field::Mark(bit))
+                        .filter(|(f, _)| *f != field)
                         .collect()
                 })
                 .collect()
         };
         programs.iter().for_each(|program| {
-            let touch = own(program).of(Word::Mark);
-            marks.iter().for_each(|packet| {
+            let footprint = own(program);
+            packets.iter().for_each(|packet| {
                 let after = executed(program, &Sets::new(), &vec![packet.clone()]);
-                bits.iter()
-                    .filter(|b| touch.write >> **b & 1 == 0)
-                    .for_each(|b| {
-                        assert!(
-                            after.iter().all(|h| value(&current(h), Field::Mark(*b))
-                                == value(packet, Field::Mark(*b))),
-                            "разряд {b} вне W изменён: {program:?}"
-                        );
-                    });
-                bits.iter()
-                    .filter(|b| touch.read >> **b & 1 == 0)
-                    .for_each(|b| {
-                        let flipped: Packet = packet
-                            .iter()
-                            .map(|(f, v)| match *f == Field::Mark(*b) {
-                                true => (*f, 1 - v),
-                                false => (*f, *v),
-                            })
-                            .collect();
-                        let other = executed(program, &Sets::new(), &vec![flipped]);
-                        assert_eq!(
-                            without(&after, *b),
-                            without(&other, *b),
-                            "разряд {b} вне R изменил исход: {program:?}"
-                        );
-                    });
+                words.iter().for_each(|(word, field)| {
+                    let touch = footprint.of(*word);
+                    bits.iter()
+                        .filter(|b| touch.write >> **b & 1 == 0)
+                        .for_each(|b| {
+                            assert!(
+                                after
+                                    .iter()
+                                    .all(|h| value(&current(h), field(*b))
+                                        == value(packet, field(*b))),
+                                "{word:?}: разряд {b} вне W изменён: {program:?}"
+                            );
+                        });
+                    bits.iter()
+                        .filter(|b| touch.read >> **b & 1 == 0)
+                        .for_each(|b| {
+                            let other =
+                                executed(program, &Sets::new(), &vec![flipped(packet, field(*b))]);
+                            assert_eq!(
+                                without(&after, field(*b)),
+                                without(&other, field(*b)),
+                                "{word:?}: разряд {b} вне R изменил исход: {program:?}"
+                            );
+                        });
+                });
             });
         });
     }
