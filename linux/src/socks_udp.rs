@@ -59,6 +59,42 @@ pub enum Unopened {
     Torn(String),
 }
 
+/// Почему датаграмма через открытую ассоциацию не прошла. Вид беды — значением: «по адресу релея
+/// никто не слушает» и «связь мертва» лечатся по-разному, а строка их не различала.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// TCP-связка управления закрыта — по RFC 1928 §7 ассоциация мертва.
+    Closed,
+    /// Ядро отказало на сокете релея (ICMP port unreachable → `ECONNREFUSED`): по адресу, который
+    /// назвал прокси, никто не слушает.
+    Refused,
+    /// Прочий отказ чтения или отправки.
+    Io(std::io::ErrorKind),
+}
+
+impl Lost {
+    fn of(err: &std::io::Error) -> Lost {
+        match err.kind() {
+            std::io::ErrorKind::ConnectionRefused => Lost::Refused,
+            other => Lost::Io(other),
+        }
+    }
+}
+
+impl std::fmt::Display for Lost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Lost::Closed => {
+                f.write_str("SOCKS5: TCP-связка управления закрыта — ассоциация мертва")
+            }
+            Lost::Refused => f.write_str("SOCKS5 UDP: по адресу релея никто не слушает"),
+            Lost::Io(kind) => write!(f, "SOCKS5 UDP: {kind}"),
+        }
+    }
+}
+
+impl std::error::Error for Lost {}
+
 impl std::fmt::Display for Unopened {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -134,18 +170,13 @@ impl Association {
     /// Завернуть `payload` заголовком [`encapsulated`] и отправить релею. `target` — настоящий
     /// адресат (голос, STUN и т. п.), не релей: релею датаграмма уходит потому, что `socket`
     /// `connect`-нут на него в [`opened`].
-    pub async fn sent(&self, target: SocketAddrV4, payload: &[u8]) -> Result<(), String> {
+    pub async fn sent(&self, target: SocketAddrV4, payload: &[u8]) -> Result<(), Lost> {
         let datagram = encapsulated(target, payload);
         self.socket
             .send(&datagram)
             .await
             .map(|_written| ())
-            .map_err(|err| {
-                format!(
-                    "SOCKS5 UDP: отправка к релею {} не удалась: {err}",
-                    self.relay
-                )
-            })
+            .map_err(|err| Lost::of(&err))
     }
 
     /// Принять одну датаграмму от релея и развернуть её [`decapsulated`]. Пропускает
@@ -158,18 +189,16 @@ impl Association {
     /// живёт только в миг чтения. Будь он объявлен до `select!`, 64 КиБ лежали бы в состоянии
     /// этого будущего всё время ожидания — у моста звонков (#355) это сотни ассоциаций, почти
     /// всегда ждущих ответа (сторож — `a_waiting_receive_does_not_hold_a_datagram_buffer`).
-    pub async fn received(&self) -> Result<(SocketAddr, Vec<u8>), String> {
+    pub async fn received(&self) -> Result<(SocketAddr, Vec<u8>), Lost> {
         let mut closed = self.closed.clone();
         loop {
             tokio::select! {
                 biased;
                 _ = closed.changed() => {
-                    return Err(
-                        "SOCKS5: TCP-связка управления закрыта — ассоциация мертва".to_string(),
-                    );
+                    return Err(Lost::Closed);
                 }
                 ready = self.socket.readable() => {
-                    ready.map_err(|err| format!("SOCKS5 UDP: ожидание релея упало: {err}"))?;
+                    ready.map_err(|err| Lost::of(&err))?;
                     match self.read_ready()? {
                         Some(datagram) => return Ok(datagram),
                         None => continue,
@@ -182,11 +211,11 @@ impl Association {
     /// Прочитать готовую датаграмму без ожидания. `None` — читать нечего: готовность оказалась
     /// ложной (`WouldBlock`, штатно по контракту `readable`), либо датаграмма пропущена как
     /// [`Decapsulated::Fragmented`]/[`Decapsulated::Malformed`] (см. докблок модуля).
-    fn read_ready(&self) -> Result<Option<(SocketAddr, Vec<u8>)>, String> {
+    fn read_ready(&self) -> Result<Option<(SocketAddr, Vec<u8>)>, Lost> {
         let mut buf = [0u8; MAX_DATAGRAM];
         match self.socket.try_recv(&mut buf) {
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-            Err(err) => Err(format!("SOCKS5 UDP: приём от релея упал: {err}")),
+            Err(err) => Err(Lost::of(&err)),
             Ok(n) => Ok(match decapsulated(&buf[..n]) {
                 Decapsulated::Datagram { from, payload } => Some((from, payload.to_vec())),
                 // Цель этот клиент называет адресом ([`encapsulated`] от `SocketAddrV4`), и доменом
@@ -219,6 +248,17 @@ impl Association {
     /// различает их.
     pub fn relay(&self) -> SocketAddrV4 {
         self.relay
+    }
+
+    /// Отложенная ошибка сокета релея (`SO_ERROR`). Отказ ядра (ICMP port unreachable) ожидание
+    /// готовности не будит — он лежит здесь, и без этого вопроса «по адресу релея никто не
+    /// слушает» неотличимо от «релей молчит».
+    pub fn pending(&self) -> Option<Lost> {
+        match self.socket.take_error() {
+            Ok(Some(err)) => Some(Lost::of(&err)),
+            Ok(None) => None,
+            Err(err) => Some(Lost::of(&err)),
+        }
     }
 }
 
