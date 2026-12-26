@@ -213,6 +213,13 @@ impl Association {
     pub fn alive(&self) -> bool {
         !*self.closed.borrow()
     }
+
+    /// Куда уходят датаграммы: адрес релея из ответа на ASSOCIATE (с законом `0.0.0.0`). Молчание
+    /// релея с недостижимым адресом и молчание его дальнего конца снаружи неразличимы — адрес
+    /// различает их.
+    pub fn relay(&self) -> SocketAddrV4 {
+        self.relay
+    }
 }
 
 impl Drop for Association {
