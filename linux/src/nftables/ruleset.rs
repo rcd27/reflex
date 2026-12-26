@@ -381,8 +381,49 @@ mod tests {
             "старая ревизия — слово"
         );
         let connmark = footprint_of(&[module("target", "CONNMARK", 1, &[])]);
-        assert_eq!(connmark.of(Word::CtMark).write, u128::from(u32::MAX));
+        assert_eq!(
+            connmark.of(Word::CtMark).write,
+            u128::from(u32::MAX),
+            "данных нет — слово"
+        );
         assert_eq!(connmark.of(Word::Mark).write, u128::from(u32::MAX));
+        // `xt_connmark_tginfo2`: ctmark, ctmask, nfmask, shift_dir, shift_bits, mode.
+        let tginfo2 = |ctmask: u32, nfmask: u32, dir: u8, bits: u8, mode: u8| -> Vec<u8> {
+            [0u32, ctmask, nfmask]
+                .iter()
+                .flat_map(|w| w.to_ne_bytes())
+                .chain([dir, bits, mode, 0])
+                .collect()
+        };
+        let restore = footprint_of(&[module(
+            "target",
+            "CONNMARK",
+            2,
+            &tginfo2(0xff00, 0xff00, 0, 0, 2),
+        )]);
+        assert_eq!(
+            (restore.of(Word::CtMark).read, restore.of(Word::Mark).write),
+            (0xff00, 0xff00),
+            "RESTORE: марка → метка своим срезом"
+        );
+        let save = footprint_of(&[module(
+            "target",
+            "CONNMARK",
+            2,
+            &tginfo2(0xff00, 0xff, 0, 8, 1),
+        )]);
+        assert_eq!(
+            (save.of(Word::Mark).read, save.of(Word::CtMark).write),
+            (0xff, 0xff00),
+            "SAVE со сдвигом влево на 8: метка 0..7 → марка 8..15"
+        );
+        let matched_ct = footprint_of(&[module(
+            "match",
+            "connmark",
+            1,
+            &[info(1, 0xf0), vec![0, 0, 0, 0]].concat(),
+        )]);
+        assert_eq!(matched_ct.of(Word::CtMark).read, 0xf0);
         let queue = footprint_of(&[nested(NFTA_LIST_ELEM, &tlv(1, b"queue\0"))]);
         assert_eq!(
             queue.of(Word::Mark).write,

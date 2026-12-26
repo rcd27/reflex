@@ -321,6 +321,47 @@ fn xt_mask(info: &[u8]) -> Option<u128> {
         .map(|four| u128::from(u32::from_ne_bytes(four)))
 }
 
+/// Слово `u32` данных модуля со сдвига `at`, в порядке хоста.
+fn u32_at(info: &[u8], at: usize) -> Option<u32> {
+    info.get(at..at + 4)
+        .and_then(|four| <[u8; 4]>::try_from(four).ok())
+        .map(u32::from_ne_bytes)
+}
+
+/// След `CONNMARK` ревизий 1 и 2 (`xt_connmark_tginfo1/2`: `ctmark, ctmask, nfmask`, затем у
+/// ревизии 2 `shift_dir, shift_bits, mode`, у ревизии 1 — `mode`). Семантика —
+/// `connmark_tg_shift` ядра:
+/// - SET — `ct = (ct & ~ctmask) ^ ctmark`: пишет `ctmask | ctmark` марки записи;
+/// - SAVE — `ct = (ct & ~ctmask) ^ ((mark & nfmask) ≪≫ shift)`: читает `nfmask` метки, пишет
+///   `ctmask | сдвиг(nfmask)` марки;
+/// - RESTORE — `mark = (mark & ~nfmask) ^ ((ct & ctmask) ≪≫ shift)`: читает `ctmask` марки, пишет
+///   `nfmask | сдвиг(ctmask)` метки.
+fn connmark(info: &[u8], rev: u32) -> Option<Footprint> {
+    let (ctmark, ctmask, nfmask) = (u32_at(info, 0)?, u32_at(info, 4)?, u32_at(info, 8)?);
+    let (dir, bits, mode) = match rev {
+        1 => (0, 0, *info.get(12)?),
+        2 => (*info.get(12)?, *info.get(13)?, *info.get(14)?),
+        _other_revision => return None,
+    };
+    let shifted = |m: u32| match dir {
+        0 => m.checked_shl(u32::from(bits)).unwrap_or(0),
+        _right => m.checked_shr(u32::from(bits)).unwrap_or(0),
+    };
+    let none = Footprint::default();
+    match mode {
+        0 => Some(none.wrote(Word::CtMark, u128::from(ctmask | ctmark))),
+        1 => Some(
+            none.read(Word::Mark, u128::from(nfmask))
+                .wrote(Word::CtMark, u128::from(ctmask | shifted(nfmask))),
+        ),
+        2 => Some(
+            none.read(Word::CtMark, u128::from(ctmask))
+                .wrote(Word::Mark, u128::from(nfmask | shifted(ctmask))),
+        ),
+        _unknown_mode => None,
+    }
+}
+
 /// След модуля iptables — по имени и данным (`xt_mark.h`, `xt_connmark.h`, `xt_connlabel.h`).
 /// Срез разбирается у `mark` ревизии 1 (`xt_mark_mtinfo1`) и `MARK` ревизии 2 (`xt_mark_tginfo2`):
 /// ими пишут свои разряды tailscale и подобные. У прочих ревизий и прочих меточных модулей — всё
@@ -338,11 +379,18 @@ fn implicit_xt(module: &Xt) -> Footprint {
             xt_mask(&module.info).unwrap_or(whole(Word::Mark)),
         ),
         (Side::Target, "MARK", _older) => Footprint::default().wrote(Word::Mark, whole(Word::Mark)),
-        (Side::Match, "connmark", _rev) => {
+        (Side::Match, "connmark", 1) => Footprint::default().read(
+            Word::CtMark,
+            xt_mask(&module.info).unwrap_or(whole(Word::CtMark)),
+        ),
+        (Side::Match, "connmark", _older) => {
             Footprint::default().read(Word::CtMark, whole(Word::CtMark))
         }
         (Side::Match, "connlabel", _rev) => everything(&[Word::Labels]),
-        (Side::Target, "CONNMARK" | "NFQUEUE", _rev) => everything(&[Word::Mark, Word::CtMark]),
+        (Side::Target, "CONNMARK", rev) => {
+            connmark(&module.info, rev).unwrap_or_else(|| everything(&[Word::Mark, Word::CtMark]))
+        }
+        (Side::Target, "NFQUEUE", _rev) => everything(&[Word::Mark, Word::CtMark]),
         (Side::Target, "TPROXY", _rev) => Footprint::default().wrote(Word::Mark, whole(Word::Mark)),
         (_side, name, _rev) if QUIET_XT.contains(&name) => Footprint::default(),
         (_side, _unknown, _rev) => everything(&WORDS),
