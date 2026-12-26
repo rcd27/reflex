@@ -15,6 +15,7 @@ use crate::detector::{DetectorEvent, Ended};
 use crate::disclosure::{joined_with, Disclosed};
 use crate::mealy::Mealy;
 use crate::splice::by_offset;
+pub use crate::target::Target;
 use crate::tls::{self, Ech, HelloNeed};
 use crate::types::{TcpFlags, TcpSegment};
 use crate::word::{Conversation, Word};
@@ -145,22 +146,25 @@ pub struct Host {
     pub ech: Ech,
 }
 
-/// Что разговор сказал о себе — две оси, как у sing-box.
+/// Что разговор сказал о себе — две оси, как у sing-box, и адресат прокси. `target` — `Silent` у
+/// разговора, который прокси ничего не называл: его цель — адресат ядра.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heard {
     pub wire: Disclosed<Wire>,
     pub host: Disclosed<Host>,
+    pub target: Disclosed<Target>,
 }
 
 impl Word for Heard {
     type Of = Conversation;
 }
 
-/// Не сказано ничего — ⊥ обеих осей.
+/// Не сказано ничего — ⊥ всех осей.
 pub fn unheard() -> Heard {
     Heard {
         wire: Disclosed::Awaited,
         host: Disclosed::Awaited,
+        target: Disclosed::Awaited,
     }
 }
 
@@ -169,6 +173,7 @@ fn silent() -> Heard {
     Heard {
         wire: Disclosed::Silent,
         host: Disclosed::Silent,
+        target: Disclosed::Silent,
     }
 }
 
@@ -178,6 +183,7 @@ fn joined(known: Heard, said: Heard) -> Heard {
     Heard {
         wire: joined_with(known.wire, said.wire, |mine, _theirs| mine),
         host: joined_with(known.host, said.host, |mine, _theirs| mine),
+        target: joined_with(known.target, said.target, |mine, _theirs| mine),
     }
 }
 
@@ -370,7 +376,7 @@ enum Asked {
     Broken,
     /// `CONNECT` к адресату; `end` — где кончился запрос и начинаются данные.
     Connect {
-        domain: Option<String>,
+        target: Option<Target>,
         end: usize,
     },
     /// Не `CONNECT` (`UDP ASSOCIATE`, `BIND`) — данных по потоку не будет.
@@ -412,17 +418,44 @@ fn request(glued: &[u8], at: usize) -> Asked {
         Some(head) => (head[1], head[3]),
     };
     let address = at + 4;
-    let (domain, end) = match atyp {
-        socks5::ATYP_V4 => (None, address + 4 + 2),
-        socks5::ATYP_V6 => (None, address + 16 + 2),
+    let addressed =
+        |(ip, port): (std::net::IpAddr, u16)| Target::Address(std::net::SocketAddr::new(ip, port));
+    let port_at = |end: usize| {
+        glued
+            .get(end - 2..end)
+            .map(|two| u16::from_be_bytes([two[0], two[1]]))
+    };
+    let (target, end) = match atyp {
+        socks5::ATYP_V4 => {
+            let end = address + 4 + 2;
+            let ip = glued
+                .get(address..address + 4)
+                .and_then(|four| <[u8; 4]>::try_from(four).ok())
+                .map(std::net::IpAddr::from);
+            (ip.zip(port_at(end)).map(addressed), end)
+        }
+        socks5::ATYP_V6 => {
+            let end = address + 16 + 2;
+            let ip = glued
+                .get(address..address + 16)
+                .and_then(|sixteen| <[u8; 16]>::try_from(sixteen).ok())
+                .map(std::net::IpAddr::from);
+            (ip.zip(port_at(end)).map(addressed), end)
+        }
         socks5::ATYP_DOMAIN => match glued.get(address) {
             None => return Asked::More,
             Some(&length) => {
+                let end = address + 1 + usize::from(length) + 2;
                 let name = glued
                     .get(address + 1..address + 1 + usize::from(length))
-                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                    .map(str::to_owned);
-                (name, address + 1 + usize::from(length) + 2)
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok());
+                (
+                    name.zip(port_at(end)).map(|(name, port)| Target::Name {
+                        name: name.into(),
+                        port,
+                    }),
+                    end,
+                )
             }
         },
         _unknown => return Asked::Broken,
@@ -430,7 +463,7 @@ fn request(glued: &[u8], at: usize) -> Asked {
     match (glued.len() >= end, command == socks5::CONNECT) {
         (false, _) => Asked::More,
         (true, false) => Asked::Other,
-        (true, true) => Asked::Connect { domain, end },
+        (true, true) => Asked::Connect { target, end },
     }
 }
 
@@ -447,30 +480,31 @@ fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, He
             Heard {
                 wire: proxied,
                 host: Disclosed::Silent,
+                target: Disclosed::Silent,
             },
         ),
-        Asked::Connect { domain, end } => {
-            tunneled(start, pieces, &glued[end..], domain, Wire::Socks)
+        Asked::Connect { target, end } => {
+            tunneled(start, pieces, &glued[end..], target, Wire::Socks)
         }
     }
 }
 
 /// Разговор, отданный HTTP-клиентом: `CONNECT` — туннель, как у SOCKS; запрос к ресурсу назван
-/// сразу (приветствия за ним нет). Адрес вместо имени — не имя: назовёт приветствие либо никто.
+/// сразу (приветствия за ним нет). Адрес вместо имени — не имя: назовёт приветствие либо никто,
+/// а адресатом он остаётся.
 fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
-    let domain = |host: String| (host.parse::<std::net::IpAddr>().is_err()).then_some(host);
     match http_proxy::asked(glued) {
         http_proxy::Asked::More => waiting(start, pieces, Wire::Http),
         http_proxy::Asked::NotHttp => tls_stream(start, pieces, glued),
-        http_proxy::Asked::Connect { host, end } => {
-            tunneled(start, pieces, &glued[end..], domain(host), Wire::Http)
+        http_proxy::Asked::Connect { target, end } => {
+            tunneled(start, pieces, &glued[end..], target, Wire::Http)
         }
-        http_proxy::Asked::Resource { host } => (
+        http_proxy::Asked::Resource { host, target } => (
             Gathered::Settled,
             Heard {
                 wire: Disclosed::Spoken(Wire::Http),
                 host: host
-                    .and_then(domain)
+                    .filter(|host| host.parse::<std::net::IpAddr>().is_err())
                     .map(|name| {
                         Disclosed::Spoken(Host {
                             name: name.into_boxed_str(),
@@ -478,6 +512,7 @@ fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Hea
                         })
                     })
                     .unwrap_or(Disclosed::Silent),
+                target: target.map_or(Disclosed::Silent, Disclosed::Spoken),
             },
         ),
     }
@@ -486,15 +521,17 @@ fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Hea
 /// Туннель прокси (`CONNECT` SOCKS5 или HTTP): имя — адресат, а если адресат — адрес, SNI
 /// приветствия следом; ECH — из приветствия. Знание выдаётся, когда судимо приветствие: имя и
 /// признак рядом с ним — одно слово, и выдать имя раньше значило бы потом спорить с собой о
-/// признаке.
+/// признаке. Адресат — каким его написал клиент; неразборчивый (нет порта) — `Silent`.
 fn tunneled(
     start: u32,
     pieces: Vec<(u64, Vec<u8>)>,
     inner: &[u8],
-    domain: Option<String>,
+    target: Option<Target>,
     wire: Wire,
 ) -> (Gathered, Heard) {
     let proxied = Disclosed::Spoken(wire);
+    let domain = target.as_ref().and_then(Target::name).map(str::to_owned);
+    let aimed = target.map_or(Disclosed::Silent, Disclosed::Spoken);
     let named = |sni: Option<String>, ech: Ech| {
         domain
             .clone()
@@ -507,22 +544,23 @@ fn tunneled(
             })
             .unwrap_or(Disclosed::Silent)
     };
+    let settled = |host| {
+        (
+            Gathered::Settled,
+            Heard {
+                wire: proxied,
+                host,
+                target: aimed.clone(),
+            },
+        )
+    };
     match tls::hello_need(inner) {
-        HelloNeed::Complete(record) => (
-            Gathered::Settled,
-            Heard {
-                wire: proxied,
-                host: named(tls::sni(&record).map(|sni| sni.name), tls::ech(&record)),
-            },
-        ),
+        HelloNeed::Complete(record) => settled(named(
+            tls::sni(&record).map(|sni| sni.name),
+            tls::ech(&record),
+        )),
         // Данные пошли и это не приветствие: его не будет, ECH не предложен.
-        HelloNeed::NotHello | HelloNeed::Oversized { .. } => (
-            Gathered::Settled,
-            Heard {
-                wire: proxied,
-                host: named(None, Ech::Absent),
-            },
-        ),
+        HelloNeed::NotHello | HelloNeed::Oversized { .. } => settled(named(None, Ech::Absent)),
         HelloNeed::More { .. } => waiting(start, pieces, wire),
     }
 }
@@ -532,6 +570,7 @@ fn stored(pieces: &[(u64, Vec<u8>)]) -> usize {
 }
 
 /// Имя и ECH из приветствия, вид провода — от зовущего (у QUIC он известен до приветствия).
+/// Приветствие напрямую прокси ничего не называет: адресат — тот, кому оно ушло.
 fn hello(record: &[u8], wire: Disclosed<Wire>) -> Heard {
     Heard {
         wire,
@@ -543,6 +582,7 @@ fn hello(record: &[u8], wire: Disclosed<Wire>) -> Heard {
                 })
             })
             .unwrap_or(Disclosed::Silent),
+        target: Disclosed::Silent,
     }
 }
 
@@ -558,6 +598,7 @@ fn datagrams(crypto: Vec<(u64, Vec<u8>)>, seen: u32, datagram: &[u8]) -> (Gather
             Heard {
                 wire: Disclosed::Spoken(Wire::Stun),
                 host: Disclosed::Silent,
+                target: Disclosed::Silent,
             },
         ),
         // Ни STUN, ни `Initial` пока не было: вид — не наш, пока не доказано обратное, а имя не
@@ -569,6 +610,7 @@ fn datagrams(crypto: Vec<(u64, Vec<u8>)>, seen: u32, datagram: &[u8]) -> (Gather
                 Heard {
                     wire: Disclosed::Silent,
                     host: Disclosed::Awaited,
+                    target: Disclosed::Silent,
                 },
             ),
         },
@@ -586,7 +628,11 @@ fn closed(crypto: &[(u64, Vec<u8>)], seen: u32) -> bool {
 /// приветствие в несколько `Initial`, Chaos Protection тасует фреймы.
 fn initials(crypto: Vec<(u64, Vec<u8>)>, seen: u32) -> (Gathered, Heard) {
     let quic = Disclosed::Spoken(Wire::Quic);
-    let unnamed = |host| Heard { wire: quic, host };
+    let unnamed = |host| Heard {
+        wire: quic,
+        host,
+        target: Disclosed::Silent,
+    };
     match tls::message_need(&by_offset(&crypto)) {
         HelloNeed::Complete(record) => (Gathered::Settled, hello(&record, quic)),
         HelloNeed::NotHello | HelloNeed::Oversized { .. } => {
@@ -822,6 +868,59 @@ mod tests {
         let heard = opened(socks_stream(false, socks5::UDP_ASSOCIATE, &target, &[]));
         assert_eq!(heard.wire, Disclosed::Spoken(Wire::Socks));
         assert_eq!(heard.host, Disclosed::Silent);
+    }
+
+    /// Адресат туннеля — каким его написал клиент, с портом, и любого вида: имя, адрес IPv4, адрес
+    /// IPv6. Адрес не становится именем, но и не теряется: Telegram через прокси зовёт адрес, за
+    /// которым MTProto без имени, и судить его можно только по адресу (nevod#395).
+    #[test]
+    fn a_tunnel_carries_its_target_with_the_port() {
+        let mtproto = [0xefu8; 64];
+        let v6 = [
+            0x20u8, 0x01, 0x06, 0x7c, 0x04, 0xe8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a,
+        ];
+        let targets = [
+            (
+                domain("t.me"),
+                Target::Name {
+                    name: "t.me".into(),
+                    port: 443,
+                },
+            ),
+            (
+                vec![socks5::ATYP_V4, 149, 154, 167, 51],
+                Target::Address(([149, 154, 167, 51], 443).into()),
+            ),
+            (
+                [&[socks5::ATYP_V6][..], &v6].concat(),
+                Target::Address((v6, 443).into()),
+            ),
+        ];
+        targets.iter().for_each(|(asked, expected)| {
+            let heard = opened(socks_stream(false, socks5::CONNECT, asked, &mtproto));
+            assert_eq!(heard.target, Disclosed::Spoken(expected.clone()));
+        });
+        let http = opened(
+            [
+                &b"CONNECT 149.154.167.51:5222 HTTP/1.1\r\n\r\n"[..],
+                &mtproto,
+            ]
+            .concat(),
+        );
+        assert_eq!(http.wire, Disclosed::Spoken(Wire::Http));
+        assert_eq!(http.host, Disclosed::Silent, "адрес — не имя");
+        assert_eq!(
+            http.target,
+            Disclosed::Spoken(Target::Address(([149, 154, 167, 51], 5222).into()))
+        );
+        let portless = opened([&b"CONNECT a.example HTTP/1.1\r\n\r\n"[..], &mtproto].concat());
+        assert_eq!(portless.target, Disclosed::Silent, "порт не выдумывается");
+        let direct = opened(tls::build_client_hello("www.youtube.com"));
+        assert_eq!(
+            direct.target,
+            Disclosed::Silent,
+            "напрямую прокси не названо ничего"
+        );
     }
 
     /// `CONNECT` HTTP-прокси к домену: имя — адресат, ECH — из приветствия следом.

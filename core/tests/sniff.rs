@@ -114,6 +114,7 @@ fn a_dns_answer_names_the_address_not_the_conversation() {
     let unnamed = Heard {
         wire: Disclosed::Silent,
         host: Disclosed::Silent,
+        target: Disclosed::Silent,
     };
     assert_eq!(named(&unnamed, mapped), Name::Mapped("www.google.com"));
 

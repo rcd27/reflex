@@ -42,6 +42,8 @@ pub mod http_proxy;
 pub mod socks5;
 pub mod socks_udp;
 pub mod stun;
+// Адресат, названный прокси, — общий для грамматик плоскости прокси и сниффа; без зависимостей.
+pub mod target;
 // СКЛЕЙКА ПО СДВИГАМ — один закон на QUIC и на TLS поверх TCP. Не под фичей: зависимостей нет, а
 // нужен он обоим.
 pub mod splice;

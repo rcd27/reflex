@@ -6,6 +6,8 @@
 //! `CONNECT` ([`Verdict`]): метод понят — и туннель открыт, или просит аутентификацию, или не
 //! дозвонился дальше; метод не понят — это не прокси.
 
+use crate::target::Target;
+
 /// Просьба о туннеле к `authority` (`хост:порт`, authority-form — только у `CONNECT`, §3.2.3).
 pub fn connect_request(authority: &str) -> Vec<u8> {
     format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").into_bytes()
@@ -86,10 +88,17 @@ pub enum Asked {
     More,
     /// Не HTTP-запрос.
     NotHttp,
-    /// `CONNECT` (authority-form, только у прокси): туннель к `host`; данные туннеля идут с `end`.
-    Connect { host: String, end: usize },
-    /// Запрос к ресурсу: absolute-form (запрос к прокси) или origin-form с `Host` (§3.2).
-    Resource { host: Option<String> },
+    /// `CONNECT` (authority-form, только у прокси): туннель к `target`; данные туннеля идут с
+    /// `end`. Authority без порта — `None`: порт у `CONNECT` обязателен (RFC 9110 §9.3.6), и
+    /// подставить его значило бы выдумать.
+    Connect { target: Option<Target>, end: usize },
+    /// Запрос к ресурсу: absolute-form (запрос к прокси) или origin-form с `Host` (§3.2). Адресат
+    /// прокси — только у absolute-form: порт из URI, без него — порт схемы (RFC 9110 §4.2); у
+    /// origin-form адресат — сервер, к которому соединились, и прокси он не назван.
+    Resource {
+        host: Option<String>,
+        target: Option<Target>,
+    },
 }
 
 /// Длиннее заголовков запроса не ждём: дальше это не голова, а тело.
@@ -126,19 +135,25 @@ fn resolved(head: &str, end: usize) -> Asked {
     };
     match line.as_slice() {
         ["CONNECT", authority, version] if version.starts_with("HTTP/1.") => Asked::Connect {
-            host: host_of(authority).to_owned(),
+            target: target_of(authority, None),
             end,
         },
         [_method, target, version] if version.starts_with("HTTP/1.") => {
-            let absolute = ["http://", "https://"]
-                .iter()
-                .find_map(|scheme| target.strip_prefix(scheme))
-                .map(|rest| rest.split('/').next().unwrap_or_default());
+            let absolute =
+                [("http://", 80), ("https://", 443)]
+                    .iter()
+                    .find_map(|(scheme, port)| {
+                        target
+                            .strip_prefix(scheme)
+                            .map(|rest| (rest.split('/').next().unwrap_or_default(), *port))
+                    });
             Asked::Resource {
                 host: absolute
+                    .map(|(authority, _)| authority)
                     .or_else(|| header("host"))
                     .map(|authority| host_of(authority).to_owned())
                     .filter(|host| !host.is_empty()),
+                target: absolute.and_then(|(authority, scheme)| target_of(authority, Some(scheme))),
             }
         }
         _other => Asked::NotHttp,
@@ -147,37 +162,91 @@ fn resolved(head: &str, end: usize) -> Asked {
 
 /// Хост из authority: без `userinfo@` и без порта; IPv6 — без скобок.
 fn host_of(authority: &str) -> &str {
+    split(authority).0
+}
+
+/// Authority — хост (без `userinfo@`, IPv6 без скобок) и порт, если он написан.
+fn split(authority: &str) -> (&str, Option<&str>) {
     let hostport = authority.rsplit('@').next().unwrap_or(authority);
     match hostport.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or(v6),
-        None => hostport.split(':').next().unwrap_or(hostport),
+        Some(v6) => match v6.split_once(']') {
+            Some((host, rest)) => (host, rest.strip_prefix(':')),
+            None => (v6, None),
+        },
+        None => match hostport.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        },
     }
+}
+
+/// Адресат из authority: хост и написанный порт, иначе порт схемы `scheme`. Порт, который не
+/// читается числом, — адресата нет, а не порт схемы: подставить его значило бы выдумать.
+fn target_of(authority: &str, scheme: Option<u16>) -> Option<Target> {
+    let (host, port) = split(authority);
+    let port = match port {
+        Some(written) => written.parse::<u16>().ok(),
+        None => scheme,
+    };
+    port.filter(|_| !host.is_empty())
+        .map(|port| Target::of(host, port))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// `CONNECT` — хост без порта, данные туннеля — после пустой строки.
+    /// `CONNECT` — адресат с его портом, данные туннеля — после пустой строки.
     #[test]
     fn a_connect_names_its_target_and_where_the_tunnel_starts() {
         let request =
-            b"CONNECT static.xx.fbcdn.net:443 HTTP/1.1\r\nHost: static.xx.fbcdn.net:443\r\n\r\n";
+            b"CONNECT static.xx.fbcdn.net:8443 HTTP/1.1\r\nHost: static.xx.fbcdn.net:8443\r\n\r\n";
         let glued: Vec<u8> = request.iter().copied().chain(*b"\x16\x03\x01").collect();
         assert_eq!(
             asked(&glued),
             Asked::Connect {
-                host: "static.xx.fbcdn.net".into(),
+                target: Some(Target::Name {
+                    name: "static.xx.fbcdn.net".into(),
+                    port: 8443
+                }),
                 end: request.len()
             }
         );
+    }
+
+    /// Адресат `CONNECT` — каким его написал клиент: адрес остаётся адресом (Telegram зовёт
+    /// `CONNECT 149.154.167.51:443`, имени нет нигде), IPv6 — без скобок; без порта и с порта
+    /// не числом — адресата нет, а не 443 (nevod#395).
+    #[test]
+    fn a_connect_target_is_what_the_client_wrote() {
+        let target = |authority: &str| match asked(
+            format!("CONNECT {authority} HTTP/1.1\r\n\r\n").as_bytes(),
+        ) {
+            Asked::Connect { target, .. } => target,
+            other => panic!("ждали CONNECT, пришло {other:?}"),
+        };
+        assert_eq!(
+            target("149.154.167.51:443"),
+            Some(Target::Address(([149, 154, 167, 51], 443).into()))
+        );
+        assert_eq!(
+            target("[2001:db8::1]:5222"),
+            Some(Target::Address(
+                "[2001:db8::1]:5222".parse().expect("адрес")
+            ))
+        );
+        assert_eq!(target("user:pw@a.example:80").map(|t| t.port()), Some(80));
+        assert_eq!(target("a.example"), None);
+        assert_eq!(target("a.example:https"), None);
+        assert_eq!(target("[2001:db8::1]"), None);
+        assert_eq!(target(":443"), None);
     }
 
     /// Запрос к прокси — хост из absolute-form; к серверу — из `Host`; IPv6 без скобок.
     #[test]
     fn a_resource_is_named_by_its_uri_or_host() {
         let named = |bytes: &[u8]| match asked(bytes) {
-            Asked::Resource { host } => host,
+            Asked::Resource { host, .. } => host,
             other => panic!("ждали запрос к ресурсу, пришло {other:?}"),
         };
         assert_eq!(
@@ -193,6 +262,29 @@ mod tests {
             Some("2001:db8::1".into())
         );
         assert_eq!(named(b"GET / HTTP/1.0\r\n\r\n"), None);
+    }
+
+    /// Адресат прокси у запроса к ресурсу — только из absolute-form: порт из URI, без него — порт
+    /// схемы; origin-form прокси ничего не называет.
+    #[test]
+    fn a_resource_names_a_target_only_in_absolute_form() {
+        let target = |bytes: &[u8]| match asked(bytes) {
+            Asked::Resource { target, .. } => target,
+            other => panic!("ждали запрос к ресурсу, пришло {other:?}"),
+        };
+        assert_eq!(
+            target(b"GET http://a.example/x HTTP/1.1\r\n\r\n").map(|t| t.port()),
+            Some(80)
+        );
+        assert_eq!(
+            target(b"GET https://a.example/x HTTP/1.1\r\n\r\n").map(|t| t.port()),
+            Some(443)
+        );
+        assert_eq!(
+            target(b"GET http://10.0.0.1:8080/ HTTP/1.1\r\n\r\n"),
+            Some(Target::Address(([10, 0, 0, 1], 8080).into()))
+        );
+        assert_eq!(target(b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"), None);
     }
 
     /// ЗАКОН: всякий префикс заголовков — «ещё»; чужой провод — не HTTP сразу.
