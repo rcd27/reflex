@@ -357,7 +357,8 @@ fn u32_at(info: &[u8], at: usize) -> Option<u32> {
 /// След `CONNMARK` ревизий 1 и 2 (`xt_connmark_tginfo1/2`: `ctmark, ctmask, nfmask`, затем у
 /// ревизии 2 `shift_dir, shift_bits, mode`, у ревизии 1 — `mode`). Семантика —
 /// `connmark_tg_shift` ядра:
-/// - SET — `ct = (ct & ~ctmask) ^ ctmark`: пишет `ctmask | ctmark` марки записи;
+/// - SET — `ct = (ct & ~ctmask) ^ ctmark`: пишет `ctmask | ctmark` марки записи; со сдвигом
+///   сдвигается всё новое значение — прочитано и переписано всё слово;
 /// - SAVE — `ct = (ct & ~ctmask) ^ ((mark & nfmask) ≪≫ shift)`: читает `nfmask` метки, пишет
 ///   `ctmask | сдвиг(nfmask)` марки;
 /// - RESTORE — `mark = (mark & ~nfmask) ^ ((ct & ctmask) ≪≫ shift)`: читает `ctmask` марки, пишет
@@ -374,8 +375,24 @@ fn connmark(info: &[u8], rev: u32) -> Option<Footprint> {
         _right => m.checked_shr(u32::from(bits)).unwrap_or(0),
     };
     let none = Footprint::default();
+    match (mode, bits) {
+        (0, 0) => Some(none.wrote(Word::CtMark, u128::from(ctmask | ctmark))),
+        // SET со сдвигом: сдвигается всё новое значение марки, уцелевшие разряды уезжают — всё
+        // слово прочитано и переписано.
+        (0, _shifted) => Some(everything(&[Word::CtMark])),
+        (mode, _bits) => connmark_moved(none, mode, ctmask, nfmask, shifted),
+    }
+}
+
+/// SAVE и RESTORE `CONNMARK` — перенос между меткой пакета и маркой записи.
+fn connmark_moved(
+    none: Footprint,
+    mode: u8,
+    ctmask: u32,
+    nfmask: u32,
+    shifted: impl Fn(u32) -> u32,
+) -> Option<Footprint> {
     match mode {
-        0 => Some(none.wrote(Word::CtMark, u128::from(ctmask | ctmark))),
         1 => Some(
             none.read(Word::Mark, u128::from(nfmask))
                 .wrote(Word::CtMark, u128::from(ctmask | shifted(nfmask))),

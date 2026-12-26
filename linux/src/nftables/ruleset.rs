@@ -397,6 +397,18 @@ mod tests {
         assert_eq!(transparent, Footprint::default(), "--transparent — условие");
         let mapped = footprint_of(&[module("target", "SET", 3, &[0; 20])]);
         assert_eq!(mapped.of(Word::Mark).write, word, "SET --map-mark");
+        // `xt_connmark_tginfo2` SET (mode 0) со сдвигом влево на 8: ctmark 1, ctmask 1.
+        let shifted_set: Vec<u8> = [1u32, 1, 0]
+            .iter()
+            .flat_map(|w| w.to_ne_bytes())
+            .chain([0, 8, 0, 0])
+            .collect();
+        let set = footprint_of(&[module("target", "CONNMARK", 2, &shifted_set)]);
+        assert_eq!(
+            (set.of(Word::CtMark).read, set.of(Word::CtMark).write),
+            (word, word),
+            "SET со сдвигом — всё слово"
+        );
         let nfqueue = footprint_of(&[module("target", "NFQUEUE", 3, &[0; 8])]);
         assert_eq!(
             nfqueue.of(Word::Labels).write,
