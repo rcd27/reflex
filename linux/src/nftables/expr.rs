@@ -496,6 +496,17 @@ fn known(name: &str, attrs: &[(u16, &[u8])]) -> Option<Expr> {
             op: be32_of(attrs, 2).and_then(CmpOp::of)?,
             data: value_of(attrs, 3)?,
         }),
+        // Группа журнала — общее пространство машины: её делят невод, ulogd, b4 и правила
+        // iptables-nft (`NFLOG`).
+        "log" => Some(Expr::Log {
+            group: attrs
+                .iter()
+                .find(|(k, _)| *k == 1)
+                .and_then(|(_, v)| crate::netlink::be16_at(v, 0)),
+            prefix: attrs.iter().find(|(k, _)| *k == 2).map(|(_, v)| {
+                String::from_utf8_lossy(v.split(|b| *b == 0).next().unwrap_or(&[])).into_owned()
+            }),
+        }),
         "immediate" => match reg_of(attrs, 1)? {
             Reg::Verdict => verdict_of(attrs, 2).map(Expr::Immediate),
             dreg => value_of(attrs, 2).map(|data| Expr::Load { dreg, data }),

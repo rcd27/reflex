@@ -32,8 +32,27 @@ pub struct Seen {
     pub chain: String,
     pub handle: u64,
     pub footprint: Footprint,
+    /// Группы журнала ядра, в которые правило копирует пакеты (`log group` и `NFLOG`).
+    pub groups: Vec<u16>,
     /// Выражения, которых словарь не понимает, — именами: их след взят с запасом («всё слово»).
     pub unknown: Vec<String>,
+}
+
+/// Группы журнала правила: `log group N` и модуль `NFLOG` (`xt_nflog_info`: `len` u32, затем
+/// `group` u16 в порядке хоста).
+fn groups(program: &[Read]) -> Vec<u16> {
+    program
+        .iter()
+        .filter_map(|read| match read {
+            Read::Known(super::expr::Expr::Log { group, .. }) => *group,
+            Read::Xt(module) if module.side == Side::Target && module.name == "NFLOG" => module
+                .info
+                .get(4..6)
+                .and_then(|two| <[u8; 2]>::try_from(two).ok())
+                .map(u16::from_ne_bytes),
+            Read::Known(_) | Read::Xt(_) | Read::Unknown(_) => None,
+        })
+        .collect()
 }
 
 /// Просьба о дампе правил всех таблиц и семейств.
@@ -81,6 +100,7 @@ pub(crate) fn rule_of(body: &[u8]) -> Option<Seen> {
         chain: find(NFTA_RULE_CHAIN).map(text)?,
         handle,
         footprint: footprint(&program),
+        groups: groups(&program),
         unknown: program
             .iter()
             .filter_map(|read| match read {
@@ -448,6 +468,33 @@ mod tests {
             2,
             &info(0x6e, 0xff)
         )])));
+    }
+
+    /// Группа журнала — общее пространство машины: правило головы называет свою (`log group`),
+    /// модуль `NFLOG` iptables-nft — свою из `xt_nflog_info`; журнал без группы (syslog) — никакой.
+    #[test]
+    fn log_groups_are_read_from_both_dialects() {
+        let heads = seen(&[Expr::Log {
+            group: Some(110),
+            prefix: None,
+        }]);
+        assert_eq!(heads.groups, vec![110]);
+        let syslog = seen(&[Expr::Log {
+            group: None,
+            prefix: Some("drop: ".into()),
+        }]);
+        assert_eq!(syslog.groups, Vec::<u16>::new());
+        let nflog: Vec<u8> = 0u32
+            .to_ne_bytes()
+            .into_iter()
+            .chain(5u16.to_ne_bytes())
+            .chain([0; 6])
+            .chain([0; 64])
+            .collect();
+        let program: Vec<Read> = attrs(&module("target", "NFLOG", 0, &nflog))
+            .map(|(_, body)| decoded(body))
+            .collect();
+        assert_eq!(groups(&program), vec![5]);
     }
 
     /// Незнакомое выражение — запас, а не недосчёт: оно читает всё, что в регистрах от слов, и
