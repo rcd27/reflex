@@ -69,8 +69,21 @@ fn ct_body(mark: u32, orig_packets: u64, reply_packets: u64, timeout_secs: u32) 
 fn view_reads_counters_and_mark() {
     let view = view_of(&ct_body(0xDEAD_BEEF, 5, 0, 118));
     assert_eq!(view.mark, 0xDEAD_BEEF);
-    assert_eq!(view.down.packets, 5, "клиент отправил пять");
-    assert_eq!(view.up.packets, 0, "цель не ответила ни разу");
+    assert_eq!(
+        view.down.map(|c| c.packets),
+        Some(5),
+        "клиент отправил пять"
+    );
+    assert_eq!(
+        view.up.map(|c| c.packets),
+        Some(0),
+        "цель не ответила ни разу — ноль насчитан, а не «счёта нет»"
+    );
+    assert_eq!(
+        view_of(&[tlv_be32(8, 1)].concat()).down,
+        None,
+        "атрибута счёта нет — счёта нет, а не ноль (nevod#395)"
+    );
     assert_eq!(view.expires_in, Some(std::time::Duration::from_secs(118)));
 }
 

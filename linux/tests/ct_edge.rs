@@ -14,14 +14,14 @@ fn view(down: u64, up: u64, expires_in_secs: u64, tcp: Option<CtTcp>) -> CtView 
         ends: CtEnds::Unknown,
         tuple: None,
         reply: None,
-        down: reflex_linux::conntrack::Counts {
+        down: Some(reflex_linux::conntrack::Counts {
             packets: down,
             bytes: 0,
-        },
-        up: reflex_linux::conntrack::Counts {
+        }),
+        up: Some(reflex_linux::conntrack::Counts {
             packets: up,
             bytes: 0,
-        },
+        }),
         started_at: None,
         expires_in: Some(Duration::from_secs(expires_in_secs)),
         tcp,
@@ -83,14 +83,14 @@ fn age_is_a_snapshot_stable_across_calls() {
 #[test]
 fn a_dump_entry_is_an_edge_without_clocks() {
     let entry = reflex_linux::conntrack::Entry {
-        orig_counts: reflex_linux::conntrack::Counts {
+        orig_counts: Some(reflex_linux::conntrack::Counts {
             packets: 14,
             bytes: 7_614,
-        },
-        reply_counts: reflex_linux::conntrack::Counts {
+        }),
+        reply_counts: Some(reflex_linux::conntrack::Counts {
             packets: 1,
             bytes: 60,
-        },
+        }),
         mark: 0x02,
         ..Default::default()
     };

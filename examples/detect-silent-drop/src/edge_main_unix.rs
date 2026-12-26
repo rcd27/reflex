@@ -84,12 +84,13 @@ pub fn main() {
             let edge = CtEdge::seen(view, base);
             // Провод EdgeSilence не читает (решает по краю), но пара его требует — выводим номинально
             // из ядерных счётчиков: ответила цель (up) или спрашивал клиент (down).
-            let narrow = match view.up.packets {
+            let packets = |c: Option<reflex_linux::conntrack::Counts>| c.map_or(0, |c| c.packets);
+            let narrow = match packets(view.up) {
                 0 => Seen::Sent {
-                    count: view.down.packets as u32,
+                    count: packets(view.down) as u32,
                 },
-                _answered => Seen::Received {
-                    count: view.up.packets as u32,
+                answered => Seen::Received {
+                    count: answered as u32,
                 },
             };
             // Трасса РИСКА: пока поток УЖЕ под подозрением, растёт ли счётчик ОТВЕТНЫХ пакетов между
@@ -98,8 +99,8 @@ pub fn main() {
             if let Recall::Ours(prior) = layout.read(view.mark) {
                 if prior.phase == Phase::Suspected {
                     eprintln!(
-                        "[trace] ct={} up_pk={} up_by={} dn_by={} imprint={}",
-                        view.id, view.up.packets, view.up.bytes, view.down.bytes, prior.imprint
+                        "[trace] ct={} up={:?} down={:?} imprint={}",
+                        view.id, view.up, view.down, prior.imprint
                     );
                 }
             }

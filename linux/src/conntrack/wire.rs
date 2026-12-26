@@ -33,8 +33,9 @@ pub struct Entry {
     /// разговор на деле отдан (слушатель на коробке), тогда как `orig` хранит, куда звал человек.
     /// `None` — кортежа ответа в записи не было (IPv6, обрыв).
     pub reply: Option<Tuple>,
-    pub orig_counts: Counts,
-    pub reply_counts: Counts,
+    /// Счёт исходного направления — как в [`CtView::down`]: `None` — ядро его не ведёт.
+    pub orig_counts: Option<Counts>,
+    pub reply_counts: Option<Counts>,
     pub mark: u32,
     /// Состояние по мнению ядра. Нужно тому, кто решает, какую запись можно забыть без вреда:
     /// `SynSent` — рукопожатия не было, рвать нечего.
@@ -130,8 +131,12 @@ pub struct CtView {
     pub tuple: Option<Tuple>,
     /// Четвёрка ответа (`CTA_TUPLE_REPLY`), только V4 — как у [`CtView::tuple`].
     pub reply: Option<Tuple>,
-    pub down: Counts,
-    pub up: Counts,
+    /// Счёт исходного направления (`CTA_COUNTERS_ORIG`). `None` — ядро его не ведёт: расширение
+    /// счёта прикладывается к записи при рождении и только при включённом `acct`, и у записи,
+    /// рождённой раньше, счёта нет никогда (nevod#395).
+    pub down: Option<Counts>,
+    /// Счёт ответного направления (`CTA_COUNTERS_REPLY`), так же.
+    pub up: Option<Counts>,
     pub started_at: Option<u64>,
     pub expires_in: Option<Duration>,
     pub tcp: Option<CtTcp>,
@@ -341,11 +346,11 @@ pub fn view_of(body: &[u8]) -> CtView {
             ..built
         },
         CTA_COUNTERS_ORIG => CtView {
-            down: counted(value),
+            down: Some(counted(value)),
             ..built
         },
         CTA_COUNTERS_REPLY => CtView {
-            up: counted(value),
+            up: Some(counted(value)),
             ..built
         },
         CTA_MARK => CtView {

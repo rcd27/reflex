@@ -32,7 +32,7 @@ fn shown(read: Result<Vec<CtEvent>, DumpError>) {
                 event.replied,
                 event.entry.dst,
                 match event.kind {
-                    CtKind::Died => event.entry.reply_counts.bytes,
+                    CtKind::Died => event.entry.reply_counts.map_or(0, |c| c.bytes),
                     CtKind::Born | CtKind::Changed => 0,
                 },
             )

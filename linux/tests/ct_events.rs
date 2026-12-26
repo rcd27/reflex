@@ -80,7 +80,7 @@ fn a_conversation_is_born_answered_and_dies() {
         events.iter().map(|event| event.replied).collect::<Vec<_>>(),
         vec![false, true, true]
     );
-    assert_eq!(events[2].entry.reply_counts.bytes, 51_200);
+    assert_eq!(events[2].entry.reply_counts.map(|c| c.bytes), Some(51_200));
     assert_eq!(events[2].entry.orig.dst_port, 443);
 }
 

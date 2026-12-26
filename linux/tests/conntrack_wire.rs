@@ -109,9 +109,9 @@ fn a_record_is_parsed_whole() {
             assert_eq!(found[0].orig.src_port, 37894);
             assert_eq!(found[0].orig.dst_port, 9443);
             assert_eq!(found[0].orig.proto, 6);
-            assert_eq!(found[0].orig_counts.packets, 34);
-            assert_eq!(found[0].orig_counts.bytes, 1_001_776);
-            assert_eq!(found[0].reply_counts.packets, 32);
+            assert_eq!(found[0].orig_counts.map(|c| c.packets), Some(34));
+            assert_eq!(found[0].orig_counts.map(|c| c.bytes), Some(1_001_776));
+            assert_eq!(found[0].reply_counts.map(|c| c.packets), Some(32));
             assert_eq!(found[0].mark, 7);
         }
         other => panic!("ждали Done с одной записью, вышло {:?}", other),
@@ -222,7 +222,7 @@ fn a_torn_nested_attribute_does_not_ruin_its_neighbours() {
         Chunk::Done(found) => {
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].orig.dst_port, 443);
-            assert_eq!(found[0].orig_counts.packets, 0);
+            assert_eq!(found[0].orig_counts, None, "счёта нет, а не ноль");
         }
         other => panic!("ждали одну запись без счётчиков, вышло {:?}", other),
     }
@@ -246,7 +246,7 @@ fn an_unknown_attribute_does_not_disturb_its_neighbours() {
     match chunk_of(&whole) {
         Chunk::Done(found) => {
             assert_eq!(found[0].orig.src_port, 5555);
-            assert_eq!(found[0].orig_counts.bytes, 120);
+            assert_eq!(found[0].orig_counts.map(|c| c.bytes), Some(120));
         }
         other => panic!("ждали разобранную запись, вышло {:?}", other),
     }

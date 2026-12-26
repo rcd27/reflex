@@ -116,19 +116,19 @@ impl CtEdge {
 
 impl EdgeView for CtEdge {
     fn down_packets(&self) -> Option<u64> {
-        Some(self.view.down.packets)
+        self.view.down.map(|c| c.packets)
     }
 
     fn up_packets(&self) -> Option<u64> {
-        Some(self.view.up.packets)
+        self.view.up.map(|c| c.packets)
     }
 
     fn down_bytes(&self) -> Option<u64> {
-        Some(self.view.down.bytes)
+        self.view.down.map(|c| c.bytes)
     }
 
     fn up_bytes(&self) -> Option<u64> {
-        Some(self.view.up.bytes)
+        self.view.up.map(|c| c.bytes)
     }
 
     /// `база(состояние) − остаток`. `None`, если состояние не из тех, чью базу держим, или ядро
@@ -157,19 +157,19 @@ impl EdgeView for CtEdge {
 /// Запись дампа — край без часов: простоя и возраста в ней нет, и снимок скажет «не считали».
 impl EdgeView for Entry {
     fn down_packets(&self) -> Option<u64> {
-        Some(self.orig_counts.packets)
+        self.orig_counts.map(|c| c.packets)
     }
 
     fn up_packets(&self) -> Option<u64> {
-        Some(self.reply_counts.packets)
+        self.reply_counts.map(|c| c.packets)
     }
 
     fn down_bytes(&self) -> Option<u64> {
-        Some(self.orig_counts.bytes)
+        self.orig_counts.map(|c| c.bytes)
     }
 
     fn up_bytes(&self) -> Option<u64> {
-        Some(self.reply_counts.bytes)
+        self.reply_counts.map(|c| c.bytes)
     }
 
     fn idle(&self) -> Option<Duration> {
