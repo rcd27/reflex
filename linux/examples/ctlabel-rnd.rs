@@ -72,7 +72,7 @@ fn labelled(port: u16, label: Label) -> Result<Relabelled, String> {
         proto: 17,
     };
     Dump::open()
-        .and_then(|dump| dump.label(&tuple, label))
+        .and_then(|dump| dump.label(&reflex_linux::conntrack::Addressed::V4(tuple), label))
         .map_err(|e| format!("ctnetlink: {e:?}"))
 }
 

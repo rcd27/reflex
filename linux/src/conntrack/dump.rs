@@ -2,7 +2,7 @@
 //! системного вызова и заперта в ней: разбор того, что легло, живёт в `wire` и мутации не знает.
 
 use super::label::{bearing, Label};
-use super::wire::{chunk_of, views_chunk_of, Chunk, CtView, Entry, Tuple};
+use super::wire::{chunk_of, views_chunk_of, Chunk, CtEnds, CtView, Entry, Tuple};
 use crate::netlink::{errno, nested, tlv};
 use libc::{c_int, c_void, close, recv, send, socket, AF_NETLINK, SOCK_RAW};
 
@@ -20,6 +20,9 @@ const CTA_TUPLE_IP: u16 = 1;
 const CTA_TUPLE_PROTO: u16 = 2;
 const CTA_IP_V4_SRC: u16 = 1;
 const CTA_IP_V4_DST: u16 = 2;
+const CTA_IP_V6_SRC: u16 = 3;
+const CTA_IP_V6_DST: u16 = 4;
+const AF_INET6_FAMILY: u8 = 10;
 const CTA_PROTO_NUM: u16 = 1;
 const CTA_PROTO_SRC_PORT: u16 = 2;
 const CTA_PROTO_DST_PORT: u16 = 3;
@@ -90,7 +93,7 @@ impl Labeller {
 
     /// Поставить бит записи.
     pub fn label(&self, tuple: &Tuple) -> Result<Relabelled, DumpError> {
-        self.dump.label(tuple, self.label)
+        self.dump.label(&Addressed::V4(*tuple), self.label)
     }
 
     /// Снять бит со всех записей, что его несут. Запись, кончившаяся между снимком и снятием
@@ -99,7 +102,7 @@ impl Labeller {
         let views = self.dump.views().map_err(Unswept::Dump)?;
         let refused: Vec<DumpError> = bearing(&views, self.label)
             .iter()
-            .filter_map(|tuple| self.dump.unlabel(tuple, self.label).err())
+            .filter_map(|record| self.dump.unlabel(record, self.label).err())
             .collect();
         match refused.first() {
             None => Ok(()),
@@ -135,29 +138,104 @@ fn request(seq: u32, family: u8) -> [u8; REQUEST_LEN as usize] {
     ]
 }
 
-/// Исходная четвёрка записи (`CTA_TUPLE_ORIG`) — по ней ядро ищет запись, так что просьба о ней
-/// не может задеть соседний разговор того же адреса.
-fn orig_of(tuple: &Tuple) -> Vec<u8> {
-    let ends: Vec<u8> = tlv(CTA_IP_V4_SRC, &tuple.src.to_be_bytes())
+/// Запись, которую можно найти: исходные концы любого семейства. «Концы неизвестны» сюда не
+/// входят — о такой записи просьбу не построить.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Addressed {
+    V4(Tuple),
+    V6 {
+        src: [u8; 16],
+        dst: [u8; 16],
+        src_port: u16,
+        dst_port: u16,
+        proto: u8,
+    },
+}
+
+impl Addressed {
+    /// Концы вида записи — если известны.
+    pub fn of(ends: &CtEnds) -> Option<Addressed> {
+        match *ends {
+            CtEnds::V4 {
+                src,
+                dst,
+                src_port,
+                dst_port,
+                proto,
+            } => Some(Addressed::V4(Tuple {
+                src,
+                dst,
+                src_port,
+                dst_port,
+                proto,
+            })),
+            CtEnds::V6 {
+                src,
+                dst,
+                src_port,
+                dst_port,
+                proto,
+            } => Some(Addressed::V6 {
+                src,
+                dst,
+                src_port,
+                dst_port,
+                proto,
+            }),
+            CtEnds::Unknown => None,
+        }
+    }
+}
+
+/// Исходная четвёрка записи (`CTA_TUPLE_ORIG`) и семейство `nfgenmsg` — по ней ядро ищет запись,
+/// так что просьба о ней не может задеть соседний разговор того же адреса. Оба семейства: бит,
+/// который ставит ядро правилом `inet`, ложится и на записи IPv6 (nevod#395).
+fn orig_of(record: &Addressed) -> (u8, Vec<u8>) {
+    let (family, addresses, src_port, dst_port, proto) = match *record {
+        Addressed::V4(tuple) => (
+            AF_INET_FAMILY,
+            [
+                tlv(CTA_IP_V4_SRC, &tuple.src.to_be_bytes()),
+                tlv(CTA_IP_V4_DST, &tuple.dst.to_be_bytes()),
+            ]
+            .concat(),
+            tuple.src_port,
+            tuple.dst_port,
+            tuple.proto,
+        ),
+        Addressed::V6 {
+            src,
+            dst,
+            src_port,
+            dst_port,
+            proto,
+        } => (
+            AF_INET6_FAMILY,
+            [tlv(CTA_IP_V6_SRC, &src), tlv(CTA_IP_V6_DST, &dst)].concat(),
+            src_port,
+            dst_port,
+            proto,
+        ),
+    };
+    let ports: Vec<u8> = tlv(CTA_PROTO_NUM, &[proto])
         .into_iter()
-        .chain(tlv(CTA_IP_V4_DST, &tuple.dst.to_be_bytes()))
+        .chain(tlv(CTA_PROTO_SRC_PORT, &src_port.to_be_bytes()))
+        .chain(tlv(CTA_PROTO_DST_PORT, &dst_port.to_be_bytes()))
         .collect();
-    let ports: Vec<u8> = tlv(CTA_PROTO_NUM, &[tuple.proto])
-        .into_iter()
-        .chain(tlv(CTA_PROTO_SRC_PORT, &tuple.src_port.to_be_bytes()))
-        .chain(tlv(CTA_PROTO_DST_PORT, &tuple.dst_port.to_be_bytes()))
-        .collect();
-    nested(
-        CTA_TUPLE_ORIG,
-        &nested(CTA_TUPLE_IP, &ends)
-            .into_iter()
-            .chain(nested(CTA_TUPLE_PROTO, &ports))
-            .collect::<Vec<u8>>(),
+    (
+        family,
+        nested(
+            CTA_TUPLE_ORIG,
+            &nested(CTA_TUPLE_IP, &addresses)
+                .into_iter()
+                .chain(nested(CTA_TUPLE_PROTO, &ports))
+                .collect::<Vec<u8>>(),
+        ),
     )
 }
 
-/// Просьба о записи IPv4 с подтверждением: заголовок, `nfgenmsg`, атрибуты.
-fn asking(seq: u32, message: u16, attrs: Vec<u8>) -> Vec<u8> {
+/// Просьба о записи с подтверждением: заголовок, `nfgenmsg` семейства, атрибуты.
+fn asking(seq: u32, message: u16, family: u8, attrs: Vec<u8>) -> Vec<u8> {
     let len = (crate::netlink::HDR + 4 + attrs.len()) as u32;
     let kind = (NFNL_SUBSYS_CTNETLINK << 8) | message;
     len.to_ne_bytes()
@@ -166,25 +244,27 @@ fn asking(seq: u32, message: u16, attrs: Vec<u8>) -> Vec<u8> {
         .chain((NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes())
         .chain(seq.to_ne_bytes())
         .chain(0u32.to_ne_bytes())
-        .chain([AF_INET_FAMILY, 0, 0, 0])
+        .chain([family, 0, 0, 0])
         .chain(attrs)
         .collect()
 }
 
-/// Просьба забыть запись по её исходной четвёрке.
+/// Просьба забыть запись IPv4 по её исходной четвёрке.
 fn forgetting(seq: u32, tuple: &Tuple) -> Vec<u8> {
-    asking(seq, IPCTNL_MSG_CT_DELETE, orig_of(tuple))
+    let (family, orig) = orig_of(&Addressed::V4(*tuple));
+    asking(seq, IPCTNL_MSG_CT_DELETE, family, orig)
 }
 
 /// Просьба переписать в записи биты `mask` значением `bits` (ядро: `(old & !mask) | bits`). Без
 /// `NLM_F_CREATE` — только существующая запись: с ним ядро завело бы новую по одной четвёрке, без
 /// ответа и счёта, и метка легла бы на пустышку.
-fn relabelling(seq: u32, tuple: &Tuple, bits: &[u8], mask: &[u8]) -> Vec<u8> {
+fn relabelling(seq: u32, record: &Addressed, bits: &[u8], mask: &[u8]) -> Vec<u8> {
+    let (family, orig) = orig_of(record);
     asking(
         seq,
         IPCTNL_MSG_CT_NEW,
-        orig_of(tuple)
-            .into_iter()
+        family,
+        orig.into_iter()
             .chain(tlv(CTA_LABELS, bits))
             .chain(tlv(CTA_LABELS_MASK, mask))
             .collect(),
@@ -192,15 +272,15 @@ fn relabelling(seq: u32, tuple: &Tuple, bits: &[u8], mask: &[u8]) -> Vec<u8> {
 }
 
 /// Поставить бит: маска — ровно он, прочие биты записи не трогаются.
-fn labelling(seq: u32, tuple: &Tuple, label: Label) -> Vec<u8> {
+fn labelling(seq: u32, record: &Addressed, label: Label) -> Vec<u8> {
     let bit = label.bitmap();
-    relabelling(seq, tuple, &bit, &bit)
+    relabelling(seq, record, &bit, &bit)
 }
 
 /// Снять бит: нули под маской из него одного.
-fn unlabelling(seq: u32, tuple: &Tuple, label: Label) -> Vec<u8> {
+fn unlabelling(seq: u32, record: &Addressed, label: Label) -> Vec<u8> {
     let bit = label.bitmap();
-    relabelling(seq, tuple, &vec![0u8; bit.len()], &bit)
+    relabelling(seq, record, &vec![0u8; bit.len()], &bit)
 }
 
 /// Чем кончилась смена метки, кроме поломки.
@@ -238,13 +318,13 @@ impl Dump {
     }
 
     /// Поставить записи бит `label`; прочие биты записи не трогаются.
-    pub fn label(&self, tuple: &Tuple, label: Label) -> Result<Relabelled, DumpError> {
-        relabelled(self.acked(&labelling(3, tuple, label)))
+    pub fn label(&self, record: &Addressed, label: Label) -> Result<Relabelled, DumpError> {
+        relabelled(self.acked(&labelling(3, record, label)))
     }
 
     /// Снять с записи бит `label`; прочие биты записи не трогаются.
-    pub fn unlabel(&self, tuple: &Tuple, label: Label) -> Result<Relabelled, DumpError> {
-        relabelled(self.acked(&unlabelling(4, tuple, label)))
+    pub fn unlabel(&self, record: &Addressed, label: Label) -> Result<Relabelled, DumpError> {
+        relabelled(self.acked(&unlabelling(4, record, label)))
     }
 
     fn acked(&self, asked: &[u8]) -> Result<(), DumpError> {
@@ -379,7 +459,7 @@ mod tests {
         ));
         let asked = forgetting(1, &b4_tuple());
         assert_eq!(asked[crate::netlink::HDR..], b4[..]);
-        let relabel = relabelling(1, &b4_tuple(), &[0; 16], &[0; 16]);
+        let relabel = relabelling(1, &Addressed::V4(b4_tuple()), &[0; 16], &[0; 16]);
         assert_eq!(
             relabel[crate::netlink::HDR..crate::netlink::HDR + b4.len()],
             b4[..],
@@ -387,12 +467,31 @@ mod tests {
         );
     }
 
+    /// Запись IPv6 адресуется своими концами и семейством `AF_INET6`: просьба читается нашим же
+    /// разбором в те же концы (nevod#395 — бит выхода на IPv6 иначе пережил бы невод).
+    #[test]
+    fn a_relabel_of_an_ipv6_record_names_its_ends() {
+        let ends = CtEnds::V6 {
+            src: [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            dst: [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+            src_port: 50_000,
+            dst_port: 443,
+            proto: 6,
+        };
+        let record = Addressed::of(&ends).unwrap_or_else(|| unreachable!("концы известны"));
+        let label = Label::new(101).unwrap_or_else(|| unreachable!("101 < 128"));
+        let asked = unlabelling(1, &record, label);
+        assert_eq!(asked.get(crate::netlink::HDR), Some(&AF_INET6_FAMILY));
+        assert_eq!(view_of(&asked[crate::netlink::HDR + 4..]).ends, ends);
+        assert_eq!(Addressed::of(&CtEnds::Unknown), None);
+    }
+
     /// Смена метки — `IPCTNL_MSG_CT_NEW` БЕЗ `NLM_F_CREATE`: обновление существующей записи, не
     /// заведение новой.
     #[test]
     fn a_relabel_updates_and_never_creates() {
         let label = Label::new(100).unwrap_or_else(|| unreachable!("100 < 128"));
-        let asked = unlabelling(5, &b4_tuple(), label);
+        let asked = unlabelling(5, &Addressed::V4(b4_tuple()), label);
         let flags = crate::netlink::u16_at(&asked, 6).unwrap_or_default();
         assert_eq!(
             crate::netlink::u16_at(&asked, 4),
@@ -436,8 +535,8 @@ mod tests {
         let full = vec![usize::MAX; 128 / width];
         let empty = vec![0usize; 128 / width];
         (0..128u8).filter_map(Label::new).for_each(|label| {
-            let set = labelling(1, &b4_tuple(), label);
-            let cleared = unlabelling(1, &b4_tuple(), label);
+            let set = labelling(1, &Addressed::V4(b4_tuple()), label);
+            let cleared = unlabelling(1, &Addressed::V4(b4_tuple()), label);
             let at = usize::from(label.bit());
             let only = |word: usize| match word == at / width {
                 true => 1usize << (at % width),
@@ -457,7 +556,7 @@ mod tests {
     #[test]
     fn the_labelled_bit_reads_back_as_itself() {
         (0..128u8).filter_map(Label::new).for_each(|label| {
-            let asked = labelling(1, &b4_tuple(), label);
+            let asked = labelling(1, &Addressed::V4(b4_tuple()), label);
             let labels = view_of(&asked[crate::netlink::HDR + 4..]).labels;
             assert!(
                 labels.is_some_and(|l| l.has(label.bit())),
