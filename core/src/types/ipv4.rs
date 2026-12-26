@@ -14,6 +14,17 @@ pub struct Ipv4Packet {
 
 const IPV4_MIN_HEADER_LEN: usize = 20;
 
+/// Где кончается пакет по полю длины. Ноль — длины в заголовке нет: так ядро помечает суперпакет
+/// до нарезки (IPv4 BIG TCP, GSO больше 64 КиБ), и пакет — весь буфер. Длина меньше заголовка —
+/// заголовок врёт, пакета нет. Иначе — не дальше буфера: снимок мог обрезать хвост.
+pub(crate) fn end_of(declared: usize, header: usize, available: usize) -> Option<usize> {
+    match declared {
+        0 => Some(available),
+        short if short < header => None,
+        long => Some(long.min(available)),
+    }
+}
+
 impl Ipv4Packet {
     pub fn parse(data: &[u8]) -> Option<Self> {
         if data.len() < IPV4_MIN_HEADER_LEN {
@@ -27,12 +38,12 @@ impl Ipv4Packet {
 
         let ihl = (data[0] & 0x0F) as usize;
         let header_len = ihl * 4;
-        if data.len() < header_len {
+        if header_len < IPV4_MIN_HEADER_LEN || data.len() < header_len {
             return None;
         }
 
         let total_length = u16::from_be_bytes([data[2], data[3]]) as usize;
-        let actual_len = total_length.min(data.len());
+        let actual_len = end_of(total_length, header_len, data.len())?;
         let id = u16::from_be_bytes([data[4], data[5]]);
         let flags_fragment = u16::from_be_bytes([data[6], data[7]]);
         let dont_fragment = (flags_fragment & 0x4000) != 0;

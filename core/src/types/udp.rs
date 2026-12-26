@@ -1,4 +1,5 @@
 use crate::types::flow::{Flow, HasFlow};
+use crate::types::ipv4::end_of;
 use crate::types::protocol::Protocol;
 use std::net::{Ipv4Addr, SocketAddr};
 
@@ -20,7 +21,8 @@ impl UdpDatagram {
         let src_port = u16::from_be_bytes([data[0], data[1]]);
         let dst_port = u16::from_be_bytes([data[2], data[3]]);
         let length = u16::from_be_bytes([data[4], data[5]]) as usize;
-        let actual_len = length.min(data.len());
+        // Ноль — длины в заголовке нет (UDP GSO, джамбограмма): датаграмма — весь буфер.
+        let actual_len = end_of(length, UDP_HEADER_LEN, data.len())?;
         let payload = data[UDP_HEADER_LEN..actual_len].to_vec();
 
         let flow = Flow {

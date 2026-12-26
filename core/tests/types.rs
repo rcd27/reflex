@@ -175,3 +175,66 @@ fn parse_udp_too_short() {
     let raw: Vec<u8> = vec![0u8; 7];
     assert!(UdpDatagram::parse(&raw, Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED, 0).is_none());
 }
+
+/// Заголовок IPv4 с полем длины `declared`, за ним `body` байт полезной нагрузки.
+fn ipv4_with(ihl: u8, declared: u16, body: usize) -> Vec<u8> {
+    let mut raw = vec![0u8; 20 + body];
+    raw[0] = 0x40 | ihl;
+    raw[2..4].copy_from_slice(&declared.to_be_bytes());
+    raw[9] = 0x06;
+    raw
+}
+
+/// Суперпакет до нарезки GSO (IPv4 BIG TCP): длины в заголовке нет, пакет — весь буфер. Копия
+/// журнала на `output` снимается именно до нарезки.
+#[test]
+fn ipv4_without_declared_length_is_the_whole_buffer() {
+    let pkt = Ipv4Packet::parse(&ipv4_with(5, 0, 1000)).expect("суперпакет разбирается");
+    assert_eq!(pkt.payload.len(), 1000);
+}
+
+#[test]
+fn ipv4_whose_length_is_shorter_than_its_header_is_no_packet() {
+    assert!(Ipv4Packet::parse(&ipv4_with(5, 19, 10)).is_none());
+    assert!(Ipv4Packet::parse(&ipv4_with(4, 40, 20)).is_none(), "IHL меньше 5");
+}
+
+/// Тотальность: на любом поле длины и IHL разбор отвечает значением, а не паникой, и нагрузка
+/// не выходит за буфер.
+#[test]
+fn ipv4_parse_is_total_over_its_length_fields() {
+    (0u8..16).for_each(|ihl| {
+        (0u16..=80).for_each(|declared| {
+            (0usize..=40).for_each(|body| {
+                let raw = ipv4_with(ihl, declared, body);
+                let parsed = Ipv4Packet::parse(&raw);
+                assert!(parsed.map_or(true, |p| p.payload.len() <= raw.len()));
+            })
+        })
+    })
+}
+
+fn udp_with(declared: u16, body: usize) -> Vec<u8> {
+    let mut raw = vec![0u8; 8 + body];
+    raw[4..6].copy_from_slice(&declared.to_be_bytes());
+    raw
+}
+
+#[test]
+fn udp_without_declared_length_is_the_whole_buffer() {
+    let any = Ipv4Addr::UNSPECIFIED;
+    let dgram = UdpDatagram::parse(&udp_with(0, 300), any, any, 0).expect("датаграмма GSO");
+    assert_eq!(dgram.payload.len(), 300);
+}
+
+#[test]
+fn udp_parse_is_total_over_its_length_field() {
+    let any = Ipv4Addr::UNSPECIFIED;
+    (0u16..=40).for_each(|declared| {
+        (0usize..=24).for_each(|body| {
+            let raw = udp_with(declared, body);
+            let parsed = UdpDatagram::parse(&raw, any, any, 0);
+            assert_eq!(parsed.is_none(), (1..8).contains(&declared), "длина {declared}");
+        })
+    })
+}
