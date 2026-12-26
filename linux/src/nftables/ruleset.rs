@@ -5,7 +5,7 @@
 //! Чужое правило нужно не целиком, а следом: что оно читает и пишет в метках. Выражения, которых
 //! словарь не знает, не теряются — их имена правило несёт, чтобы отказ «занято» мог их назвать.
 
-use super::expr::{decoded, Read};
+use super::expr::{decoded, Read, Side};
 use super::footprint::{footprint, Footprint};
 use crate::netlink::{attrs, be32_at, portion_of, Portion, HDR};
 
@@ -85,6 +85,14 @@ pub(crate) fn rule_of(body: &[u8]) -> Option<Seen> {
             .iter()
             .filter_map(|read| match read {
                 Read::Unknown(name) => Some(name.clone()),
+                Read::Xt(module) => Some(format!(
+                    "{}:{}",
+                    match module.side {
+                        Side::Match => "match",
+                        Side::Target => "target",
+                    },
+                    module.name
+                )),
                 Read::Known(_) => None,
             })
             .collect(),
@@ -309,6 +317,96 @@ mod tests {
             },
         ]);
         assert_eq!(ct.footprint.of(Word::CtMark).read, 0xff00_0000);
+    }
+
+    /// Элемент модуля iptables, каким его кладёт iptables-nft: `match`/`target` с именем,
+    /// ревизией и данными.
+    fn module(side: &str, name: &str, rev: u32, info: &[u8]) -> Vec<u8> {
+        nested(
+            NFTA_LIST_ELEM,
+            &[
+                tlv(1, format!("{side}\0").as_bytes()),
+                nested(
+                    2,
+                    &[
+                        tlv(1, format!("{name}\0").as_bytes()),
+                        tlv(2, &rev.to_be_bytes()),
+                        tlv(3, info),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        )
+    }
+
+    fn footprint_of(elements: &[Vec<u8>]) -> Footprint {
+        let program: Vec<Read> = elements
+            .iter()
+            .flat_map(|element| {
+                attrs(element)
+                    .map(|(_, body)| decoded(body))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        footprint(&program)
+    }
+
+    /// Модули iptables трогают метку сами, мимо регистров (найдено холодным прогоном станции
+    /// 26.12: 234 правила, «занято — ничего» при tailscale, чьи правила маршрутизации смотрят на
+    /// `0xff0000`). `MARK` ревизии 2 и `mark` ревизии 1 — своим срезом из `xt_mark_*info*`;
+    /// `CONNMARK` и `NFQUEUE` — метками целиком; незнакомое имя — всеми словами; безмолвные
+    /// (`comment`, `conntrack`, `MASQUERADE`) — ничем. Голый `queue` nf_tables — как `NFQUEUE`.
+    #[test]
+    fn iptables_modules_touch_marks_by_themselves() {
+        let info = |mark: u32, mask: u32| -> Vec<u8> {
+            mark.to_ne_bytes()
+                .into_iter()
+                .chain(mask.to_ne_bytes())
+                .collect()
+        };
+        let tailscale = footprint_of(&[module("target", "MARK", 2, &info(0x4_0000, 0xff_0000))]);
+        assert_eq!(tailscale.of(Word::Mark).write, 0xff_0000);
+        let matched = footprint_of(&[module(
+            "match",
+            "mark",
+            1,
+            &[info(0x8_0000, 0xff_0000), vec![0, 0, 0, 0]].concat(),
+        )]);
+        assert_eq!(matched.of(Word::Mark).read, 0xff_0000);
+        let old = footprint_of(&[module("target", "MARK", 0, &info(1, 1))]);
+        assert_eq!(
+            old.of(Word::Mark).write,
+            u128::from(u32::MAX),
+            "старая ревизия — слово"
+        );
+        let connmark = footprint_of(&[module("target", "CONNMARK", 1, &[])]);
+        assert_eq!(connmark.of(Word::CtMark).write, u128::from(u32::MAX));
+        assert_eq!(connmark.of(Word::Mark).write, u128::from(u32::MAX));
+        let queue = footprint_of(&[nested(NFTA_LIST_ELEM, &tlv(1, b"queue\0"))]);
+        assert_eq!(
+            queue.of(Word::Mark).write,
+            u128::from(u32::MAX),
+            "программа ставит метку"
+        );
+        let strange = footprint_of(&[module("target", "WHATEVER", 0, &[])]);
+        assert_eq!(
+            strange.of(Word::Labels).write,
+            u128::MAX,
+            "незнакомое — все слова"
+        );
+        let quiet = footprint_of(&[
+            module("match", "comment", 0, b"docker\0"),
+            module("match", "conntrack", 3, &[0; 16]),
+            module("target", "MASQUERADE", 0, &[]),
+        ]);
+        assert_eq!(quiet, Footprint::default());
+        assert!(tailscale.commutes_with(&footprint_of(&[module(
+            "target",
+            "MARK",
+            2,
+            &info(0x6e, 0xff)
+        )])));
     }
 
     /// Незнакомое выражение — запас, а не недосчёт: оно читает всё, что в регистрах от слов, и

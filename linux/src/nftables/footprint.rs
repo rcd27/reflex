@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use super::expr::{CtKey, Expr, MetaKey, Read, Reg};
+use super::expr::{CtKey, Expr, MetaKey, Read, Reg, Side, Xt};
 
 /// Слово, разряды которого делят между собой программы машины.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -206,10 +206,161 @@ fn loaded(word: Option<Word>) -> (usize, Held) {
     }
 }
 
+/// Выражения nf_tables, которых словарь не разбирает, но которые меток заведомо не касаются: ни
+/// ключа метки, ни передачи пакета программе. Их след — только регистры. Прочие незнакомые могут
+/// тронуть метку сами, мимо регистров (`queue` отдаёт пакет программе, а та ставит метку
+/// вердиктом) — их след взят всеми словами.
+const QUIET: &[&str] = &[
+    "payload",
+    "lookup",
+    "counter",
+    "log",
+    "byteorder",
+    "range",
+    "socket",
+    "fib",
+    "limit",
+    "quota",
+    "nat",
+    "masq",
+    "redir",
+    "reject",
+    "exthdr",
+    "rt",
+    "numgen",
+    "hash",
+    "notrack",
+    "flow_offload",
+    "synproxy",
+    "osf",
+    "xfrm",
+    "last",
+    "connlimit",
+    "dup",
+    "fwd",
+    "tproxy",
+    "dynset",
+    "objref",
+    // Ключ `meta`/`ct`, которого нет в словаре, — не метка: метки словарь знает. Незнакомые формы
+    // `cmp`/`bitwise`/`immediate` действуют на регистры, а их судит поток данных.
+    "meta",
+    "ct",
+    "cmp",
+    "bitwise",
+    "immediate",
+];
+
+/// Модули iptables, которые меток не касаются: условия по адресам, портам, состоянию, сокету;
+/// действия NAT, отказа, журнала, правки заголовков.
+const QUIET_XT: &[&str] = &[
+    "addrtype",
+    "comment",
+    "conntrack",
+    "state",
+    "tcp",
+    "udp",
+    "icmp",
+    "icmp6",
+    "multiport",
+    "iprange",
+    "physdev",
+    "policy",
+    "set",
+    "limit",
+    "hashlimit",
+    "length",
+    "pkttype",
+    "owner",
+    "mac",
+    "devgroup",
+    "cgroup",
+    "socket",
+    "recent",
+    "string",
+    "ttl",
+    "hl",
+    "dscp",
+    "tos",
+    "ecn",
+    "MASQUERADE",
+    "SNAT",
+    "DNAT",
+    "REDIRECT",
+    "NETMAP",
+    "REJECT",
+    "LOG",
+    "NFLOG",
+    "TCPMSS",
+    "TCPOPTSTRIP",
+    "CHECKSUM",
+    "NOTRACK",
+    "CT",
+    "TRACE",
+    "AUDIT",
+    "CLASSIFY",
+    "DSCP",
+    "TOS",
+    "TTL",
+    "HL",
+    "SET",
+];
+
+const WORDS: [Word; 3] = [Word::Mark, Word::CtMark, Word::Labels];
+
+/// Касание слов целиком — чтением и записью.
+fn everything(words: &[Word]) -> Footprint {
+    words.iter().fold(Footprint::default(), |f, word| {
+        f.read(*word, word.all()).wrote(*word, word.all())
+    })
+}
+
+/// Маска из данных модуля `mark`/`MARK` новых ревизий: `{ __u32 mark, mask; … }` в порядке хоста.
+fn xt_mask(info: &[u8]) -> Option<u128> {
+    info.get(4..8)
+        .and_then(|four| <[u8; 4]>::try_from(four).ok())
+        .map(|four| u128::from(u32::from_ne_bytes(four)))
+}
+
+/// След модуля iptables — по имени и данным (`xt_mark.h`, `xt_connmark.h`, `xt_connlabel.h`).
+/// Срез разбирается у `mark` ревизии 1 (`xt_mark_mtinfo1`) и `MARK` ревизии 2 (`xt_mark_tginfo2`):
+/// ими пишут свои разряды tailscale и подобные. У прочих ревизий и прочих меточных модулей — всё
+/// слово; у незнакомых имён — все слова.
+fn implicit_xt(module: &Xt) -> Footprint {
+    let whole = |word: Word| word.all();
+    match (module.side, module.name.as_str(), module.rev) {
+        (Side::Match, "mark", 1) => Footprint::default().read(
+            Word::Mark,
+            xt_mask(&module.info).unwrap_or(whole(Word::Mark)),
+        ),
+        (Side::Match, "mark", _older) => Footprint::default().read(Word::Mark, whole(Word::Mark)),
+        (Side::Target, "MARK", 2) => Footprint::default().wrote(
+            Word::Mark,
+            xt_mask(&module.info).unwrap_or(whole(Word::Mark)),
+        ),
+        (Side::Target, "MARK", _older) => Footprint::default().wrote(Word::Mark, whole(Word::Mark)),
+        (Side::Match, "connmark", _rev) => {
+            Footprint::default().read(Word::CtMark, whole(Word::CtMark))
+        }
+        (Side::Match, "connlabel", _rev) => everything(&[Word::Labels]),
+        (Side::Target, "CONNMARK" | "NFQUEUE", _rev) => everything(&[Word::Mark, Word::CtMark]),
+        (Side::Target, "TPROXY", _rev) => Footprint::default().wrote(Word::Mark, whole(Word::Mark)),
+        (_side, name, _rev) if QUIET_XT.contains(&name) => Footprint::default(),
+        (_side, _unknown, _rev) => everything(&WORDS),
+    }
+}
+
 /// Один шаг потока данных.
 fn stepped((footprint, regs): (Footprint, Regs), read: &Read) -> (Footprint, Regs) {
     match read {
-        Read::Unknown(_) => (read_all(footprint, &regs), Regs::new()),
+        Read::Xt(module) => (footprint.and(&implicit_xt(module)), regs),
+        Read::Unknown(name) => {
+            let implicit = match (name.as_str(), QUIET.contains(&name.as_str())) {
+                ("queue", _quiet) => everything(&[Word::Mark, Word::CtMark]),
+                (_name, true) => Footprint::default(),
+                (_name, false) => everything(&WORDS),
+            };
+            (read_all(footprint, &regs).and(&implicit), Regs::new())
+        }
         Read::Known(expr) => match expr {
             Expr::Meta { key, dreg } => {
                 let (len, held) = loaded(word_of_meta(*key));

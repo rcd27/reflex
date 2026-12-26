@@ -64,6 +64,21 @@ fn main() {
                 rules.len(),
                 line(&machine)
             );
+            let unknown: std::collections::BTreeMap<&str, usize> = rules
+                .iter()
+                .flat_map(|rule| rule.unknown.iter())
+                .fold(Default::default(), |mut seen, name| {
+                    *seen.entry(name.as_str()).or_default() += 1;
+                    seen
+                });
+            println!(
+                "незнакомо по машине: {}",
+                unknown
+                    .iter()
+                    .map(|(name, n)| format!("{name}×{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
         }
     }
 }

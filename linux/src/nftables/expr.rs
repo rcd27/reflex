@@ -381,7 +381,40 @@ impl Expr {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Read {
     Known(Expr),
+    /// Модуль iptables внутри правила nf_tables — слой совместимости `match`/`target`, которым
+    /// ставят правила iptables-nft (docker, tailscale). Модуль действует на пакет сам, мимо
+    /// регистров: его след выводится из имени и данных, а не из потока по регистрам.
+    Xt(Xt),
     Unknown(String),
+}
+
+/// Сторона модуля iptables: условие или действие.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Match,
+    Target,
+}
+
+/// Модуль iptables: имя, ревизия и данные (`struct xt_*_info` в порядке хоста).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Xt {
+    pub(crate) side: Side,
+    pub(crate) name: String,
+    pub(crate) rev: u32,
+    pub(crate) info: Vec<u8>,
+}
+
+/// Модуль iptables из данных `match`/`target` (`NFTA_MATCH_*` и `NFTA_TARGET_*` нумерованы
+/// одинаково: имя 1, ревизия 2, данные 3).
+fn xt(side: Side, attrs: &[(u16, &[u8])]) -> Option<Xt> {
+    let find = |kind: u16| attrs.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v);
+    Some(Xt {
+        side,
+        name: String::from_utf8_lossy(find(1)?.split(|b| *b == 0).next().unwrap_or(&[]))
+            .into_owned(),
+        rev: be32_of(attrs, 2).unwrap_or(0),
+        info: find(3).map(<[u8]>::to_vec).unwrap_or_default(),
+    })
 }
 
 fn be32_of(attrs: &[(u16, &[u8])], kind: u16) -> Option<u32> {
@@ -487,5 +520,13 @@ pub(crate) fn decoded(element: &[u8]) -> Read {
         .find(|(k, _)| *k == NFTA_EXPR_DATA)
         .map(|(_, v)| crate::netlink::attrs(v).collect())
         .unwrap_or_default();
-    known(&name, &data).map_or(Read::Unknown(name), Read::Known)
+    let module = match name.as_str() {
+        "match" => xt(Side::Match, &data),
+        "target" => xt(Side::Target, &data),
+        _not_iptables => None,
+    };
+    match module {
+        Some(module) => Read::Xt(module),
+        None => known(&name, &data).map_or(Read::Unknown(name), Read::Known),
+    }
 }
