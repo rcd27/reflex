@@ -496,8 +496,8 @@ fn known(name: &str, attrs: &[(u16, &[u8])]) -> Option<Expr> {
             op: be32_of(attrs, 2).and_then(CmpOp::of)?,
             data: value_of(attrs, 3)?,
         }),
-        // Группа журнала — общее пространство машины: её делят невод, ulogd, b4 и правила
-        // iptables-nft (`NFLOG`).
+        // Группа журнала — общее пространство машины: её делят все читатели nflog (ulogd и
+        // подобные) и правила iptables-nft (`NFLOG`).
         "log" => Some(Expr::Log {
             group: attrs
                 .iter()

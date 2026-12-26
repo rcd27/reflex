@@ -1,4 +1,5 @@
-//! КОНФОРМАНС nft-модели против NetKAT (nevod#396, шаг 2). Два слоя одного правила:
+//! КОНФОРМАНС nft-модели против NetKAT (канон — `docs/vision/2026-12-26-packets-sets-policies.md`).
+//! Два слоя одного правила:
 //!
 //! - ЗАМЫСЕЛ — условия и действия, переведённые в терм эталона ([`super::netkat`]): условие —
 //!   тест, журнал — `dup` (копия nflog и есть пакет, записанный в историю), `ct label set` —
@@ -37,8 +38,14 @@ fn verdict_value(verdict: Verdict) -> u64 {
 
 fn counter_field(counter: Counter, dir: CtDir) -> Field {
     Field::Counter {
-        bytes: matches!(counter, Counter::Bytes),
-        reply: matches!(dir, CtDir::Reply),
+        bytes: match counter {
+            Counter::Bytes => true,
+            Counter::Packets => false,
+        },
+        reply: match dir {
+            CtDir::Reply => true,
+            CtDir::Original => false,
+        },
     }
 }
 
@@ -674,7 +681,7 @@ mod tests {
 
     /// КЛЕТКА «ВНЕ МОДЕЛИ»: будильник меток (`Rule::waking`) в NetKAT тождественно ничего не делает
     /// — `nfproto=4 ; nfproto=6 ≡ 0` (PA-CONTRA), и ядро исполняет его так же. А в ядре он меняет
-    /// скрытое состояние — место под метки у будущих записей (nevod#394): семантически ноль,
+    /// скрытое состояние — место под метки у будущих записей: семантически ноль,
     /// операционно не ноль. Этот закон держит первую половину; вторую держит опыт `ctlabel-rnd`.
     #[test]
     fn the_waking_rule_is_nothing_to_the_model() {
