@@ -9,17 +9,21 @@
 
 mod batch;
 mod expr;
+mod footprint;
 mod model;
+mod ruleset;
 mod socket;
 mod support;
 
 pub use batch::{framed, judged, Doing, Framed, Message, Refusal, Removal, Sent};
 pub use expr::{CtDir, Verdict};
+pub use footprint::{Footprint, Touch, Word};
 pub use model::{
     Absent, Chain, Condition, Counter, Element, Family, Field, Hook, Key, Label, Log, Nfproto,
     Packet, Rule, Set, Table, Unbuilt, Value,
 };
-pub use socket::{NftError, Owner, Unknown};
+pub use ruleset::Seen;
+pub use socket::{ruleset, NftError, Owner, Unknown};
 pub use support::{cgroup_ids, kernel, supports, Kernel, Need, Unsupported};
 
 #[cfg(test)]

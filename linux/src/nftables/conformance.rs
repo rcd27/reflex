@@ -206,21 +206,45 @@ fn read(regs: &[u8], reg: Reg, len: usize) -> Vec<u8> {
     regs.iter().skip(offset(reg)).take(len).copied().collect()
 }
 
+/// Слово из разрядов `bit(0..32)` пакета — 4 байта в порядке хоста, как метку кладёт ядро.
+fn word(packet: &Packet, bit: fn(u8) -> Field) -> Vec<u8> {
+    (0..32u8)
+        .filter(|b| value(packet, bit(*b)) == 1)
+        .fold(0u32, |w, b| w | 1 << b)
+        .to_ne_bytes()
+        .to_vec()
+}
+
+/// Запись слова из регистра в разряды `bit(0..32)` — все 32: ядро пишет `skb->mark` и `ct mark`
+/// целиком (`nft_meta_set_eval`, `nft_ct_set_eval`), маска — забота правила.
+fn stored(history: History, data: &[u8], bit: fn(u8) -> Field) -> History {
+    let w = <[u8; 4]>::try_from(data.get(..4).unwrap_or(&[0; 4]))
+        .map(u32::from_ne_bytes)
+        .unwrap_or(0);
+    (0..32u8).fold(history, |h, b| with(&h, bit(b), u64::from(w >> b & 1)))
+}
+
 /// Что даёт загрузка поля ядра в регистр.
 fn loaded(expr: &Expr, packet: &Packet) -> Option<(Reg, Vec<u8>)> {
     match expr {
-        Expr::Meta { key, dreg } => {
-            let field = match key {
-                MetaKey::Nfproto => Field::Nfproto,
-                MetaKey::L4proto => Field::L4proto,
-            };
-            Some((*dreg, vec![value(packet, field) as u8]))
-        }
+        Expr::Meta { key, dreg } => Some((
+            *dreg,
+            match key {
+                MetaKey::Mark => word(packet, Field::Mark),
+                MetaKey::Nfproto => vec![value(packet, Field::Nfproto) as u8],
+                MetaKey::L4proto => vec![value(packet, Field::L4proto) as u8],
+            },
+        )),
         Expr::Ct {
             key: CtKey::Direction,
             dreg,
             ..
         } => Some((*dreg, vec![value(packet, Field::Direction) as u8])),
+        Expr::Ct {
+            key: CtKey::Mark,
+            dreg,
+            ..
+        } => Some((*dreg, word(packet, Field::CtMark))),
         Expr::Ct {
             key: CtKey::Labels,
             dreg,
@@ -233,7 +257,7 @@ fn loaded(expr: &Expr, packet: &Packet) -> Option<(Reg, Vec<u8>)> {
         } => {
             let counter = match key {
                 CtKey::Bytes => Counter::Bytes,
-                CtKey::Packets | CtKey::Direction | CtKey::Labels => Counter::Packets,
+                CtKey::Packets | CtKey::Direction | CtKey::Labels | CtKey::Mark => Counter::Packets,
             };
             let field = counter_field(counter, dir.unwrap_or(CtDir::Original));
             Some((*dreg, value(packet, field).to_ne_bytes().to_vec()))
@@ -268,7 +292,8 @@ fn loaded(expr: &Expr, packet: &Packet) -> Option<(Reg, Vec<u8>)> {
         | Expr::Log { .. }
         | Expr::Immediate(_)
         | Expr::Bitwise { .. }
-        | Expr::CtSet { .. } => None,
+        | Expr::CtSet { .. }
+        | Expr::MetaSet { .. } => None,
     }
 }
 
@@ -297,11 +322,17 @@ fn stepped(regs: Vec<u8>, history: History, expr: &Expr, sets: &Sets) -> Step {
         false => Step::Stopped(history),
     };
     match expr {
+        // Порядок — побайтный, как `memcmp` в `nft_cmp_eval`: данные правила уже в порядке
+        // сравнения (big-endian), его наводит `byteorder` перед `cmp`.
         Expr::Cmp { sreg, op, data } => {
-            let equal = read(&regs, *sreg, data.len()) == *data;
+            let order = read(&regs, *sreg, data.len()).cmp(data);
             let ok = match op {
-                CmpOp::Eq => equal,
-                CmpOp::Neq => !equal,
+                CmpOp::Eq => order.is_eq(),
+                CmpOp::Neq => order.is_ne(),
+                CmpOp::Lt => order.is_lt(),
+                CmpOp::Lte => order.is_le(),
+                CmpOp::Gt => order.is_gt(),
+                CmpOp::Gte => order.is_ge(),
             };
             pass(ok, regs, history)
         }
@@ -315,9 +346,10 @@ fn stepped(regs: Vec<u8>, history: History, expr: &Expr, sets: &Sets) -> Step {
         Expr::Range { sreg, op, from, to } => {
             let x = read(&regs, *sreg, from.len());
             let inside = *from <= x && x <= *to;
+            // У `range` ядро знает только «внутри» и «снаружи» (`nft_range_eval`).
             let ok = match op {
                 CmpOp::Eq => inside,
-                CmpOp::Neq => !inside,
+                CmpOp::Neq | CmpOp::Lt | CmpOp::Lte | CmpOp::Gt | CmpOp::Gte => !inside,
             };
             pass(ok, regs, history)
         }
@@ -356,7 +388,30 @@ fn stepped(regs: Vec<u8>, history: History, expr: &Expr, sets: &Sets) -> Step {
                 .fold(history, |h, bit| with(&h, Field::Label(bit), 1));
             Step::Going(regs, history)
         }
-        Expr::CtSet { .. } => Step::Going(regs, history),
+        Expr::CtSet {
+            key: CtKey::Mark,
+            sreg,
+        } => Step::Going(
+            regs.clone(),
+            stored(history, &read(&regs, *sreg, 4), Field::CtMark),
+        ),
+        Expr::MetaSet {
+            key: MetaKey::Mark,
+            sreg,
+        } => Step::Going(
+            regs.clone(),
+            stored(history, &read(&regs, *sreg, 4), Field::Mark),
+        ),
+        // Направление, счётчики, семейство и протокол ядро писать не даёт: правило с такой записью
+        // не загрузится, и судить его исполнение не о чем.
+        Expr::CtSet {
+            key: CtKey::Direction | CtKey::Packets | CtKey::Bytes,
+            ..
+        }
+        | Expr::MetaSet {
+            key: MetaKey::Nfproto | MetaKey::L4proto,
+            ..
+        } => Step::Stopped(history),
         Expr::Log { .. } => Step::Going(
             regs,
             run(&Policy::Dup, &history)
@@ -632,5 +687,99 @@ mod tests {
         let intent = intended(&both, &[Act::Label(heard())], None, &values(), &sets);
         assert_eq!(agree(&rule.program, &intent, &all, &sets), None);
         assert!(equivalent(&intent, &Policy::Skip, &all));
+    }
+
+    /// СЛЕД ПРОТИВ МОДЕЛИ МАШИНЫ (`footprint`): след — не мнение о правиле, а следствие его
+    /// исполнения. Разряд метки вне `W` исполнение не меняет; разряд вне `R` не меняет ничего, кроме
+    /// себя самого. На правилах, какими метки пишут и читают чужие инструменты: чтение разряда 30
+    /// (zapret), запись младшего байта поверх прочих, запись словом.
+    #[test]
+    fn the_footprint_is_what_the_kernel_does() {
+        use super::super::footprint::{own, Word};
+        let bits = [0u8, 7, 8, 30, 31];
+        let marks = domain(
+            &bits
+                .iter()
+                .map(|b| (Field::Mark(*b), vec![0, 1]))
+                .chain([(Field::Verdict, vec![CONTINUE])])
+                .collect::<Vec<_>>(),
+        );
+        let mark = Expr::Meta {
+            key: MetaKey::Mark,
+            dreg: Reg::Slot(0),
+        };
+        let masked = |mask: u32, xor: u32| Expr::Bitwise {
+            sreg: Reg::Slot(0),
+            dreg: Reg::Slot(0),
+            mask: mask.to_ne_bytes().to_vec(),
+            xor: xor.to_ne_bytes().to_vec(),
+        };
+        let set = Expr::MetaSet {
+            key: MetaKey::Mark,
+            sreg: Reg::Slot(0),
+        };
+        let programs = [
+            vec![
+                mark.clone(),
+                masked(0x4000_0000, 0),
+                Expr::Cmp {
+                    sreg: Reg::Slot(0),
+                    op: CmpOp::Eq,
+                    data: 0u32.to_ne_bytes().to_vec(),
+                },
+                Expr::Immediate(Verdict::Accept),
+            ],
+            vec![mark.clone(), masked(0xffff_ff00, 0x6e), set.clone()],
+            vec![
+                Expr::Load {
+                    dreg: Reg::Slot(0),
+                    data: 0x6eu32.to_ne_bytes().to_vec(),
+                },
+                set,
+            ],
+        ];
+        let without = |histories: &BTreeSet<History>, bit: u8| -> BTreeSet<Packet> {
+            histories
+                .iter()
+                .map(|h| {
+                    current(h)
+                        .into_iter()
+                        .filter(|(f, _)| *f != Field::Mark(bit))
+                        .collect()
+                })
+                .collect()
+        };
+        programs.iter().for_each(|program| {
+            let touch = own(program).of(Word::Mark);
+            marks.iter().for_each(|packet| {
+                let after = executed(program, &Sets::new(), &vec![packet.clone()]);
+                bits.iter()
+                    .filter(|b| touch.write >> **b & 1 == 0)
+                    .for_each(|b| {
+                        assert!(
+                            after.iter().all(|h| value(&current(h), Field::Mark(*b))
+                                == value(packet, Field::Mark(*b))),
+                            "разряд {b} вне W изменён: {program:?}"
+                        );
+                    });
+                bits.iter()
+                    .filter(|b| touch.read >> **b & 1 == 0)
+                    .for_each(|b| {
+                        let flipped: Packet = packet
+                            .iter()
+                            .map(|(f, v)| match *f == Field::Mark(*b) {
+                                true => (*f, 1 - v),
+                                false => (*f, *v),
+                            })
+                            .collect();
+                        let other = executed(program, &Sets::new(), &vec![flipped]);
+                        assert_eq!(
+                            without(&after, *b),
+                            without(&other, *b),
+                            "разряд {b} вне R изменил исход: {program:?}"
+                        );
+                    });
+            });
+        });
     }
 }

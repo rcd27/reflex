@@ -235,10 +235,12 @@ impl Absent {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn set(&self) -> &str {
         &self.set
     }
 
+    #[cfg(test)]
     pub(crate) fn tuple(&self) -> &[Packet] {
         &self.tuple
     }
@@ -370,6 +372,12 @@ impl Rule {
                 ])
                 .collect(),
         }
+    }
+
+    /// След правила — какие разряды меток оно читает и пишет, той же мерой, что чужих правил
+    /// ([`super::ruleset`]).
+    pub fn footprint(&self) -> super::footprint::Footprint {
+        super::footprint::own(&self.program)
     }
 
     pub fn new(

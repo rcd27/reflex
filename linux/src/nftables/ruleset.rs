@@ -1,0 +1,338 @@
+//! Чтение правил nf_tables — всех таблиц машины, своих и чужих, — дампом `NFT_MSG_GETRULE` по
+//! netlink, без процесса `nft`. Разбор чистый: порция ответа → правила со следом
+//! ([`super::footprint`]). Сокет — в [`super::socket::ruleset`].
+//!
+//! Чужое правило нужно не целиком, а следом: что оно читает и пишет в метках. Выражения, которых
+//! словарь не знает, не теряются — их имена правило несёт, чтобы отказ «занято» мог их назвать.
+
+use super::expr::{decoded, Read};
+use super::footprint::{footprint, Footprint};
+use crate::netlink::{attrs, be32_at, portion_of, Portion, HDR};
+
+const NFNL_SUBSYS_NFTABLES: u16 = 10;
+const NFT_MSG_NEWRULE: u16 = 6;
+const NFT_MSG_GETRULE: u16 = 7;
+const NFTA_RULE_TABLE: u16 = 1;
+const NFTA_RULE_CHAIN: u16 = 2;
+const NFTA_RULE_HANDLE: u16 = 3;
+const NFTA_RULE_EXPRESSIONS: u16 = 4;
+const NFTA_LIST_ELEM: u16 = 1;
+const NLM_F_REQUEST: u16 = 0x1;
+const NLM_F_DUMP: u16 = 0x300;
+/// `NFPROTO_UNSPEC`: правила всех семейств.
+const ALL_FAMILIES: u8 = 0;
+const NFGEN: usize = 4;
+
+/// Правило машины, как его держит ядро: где оно и что оно делает с метками.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    /// Семейство таблицы (`NFPROTO_*`: inet 1, ip 2, ip6 10, …).
+    pub family: u8,
+    pub table: String,
+    pub chain: String,
+    pub handle: u64,
+    pub footprint: Footprint,
+    /// Выражения, которых словарь не понимает, — именами: их след взят с запасом («всё слово»).
+    pub unknown: Vec<String>,
+}
+
+/// Просьба о дампе правил всех таблиц и семейств.
+pub(crate) fn request(seq: u32) -> Vec<u8> {
+    let kind = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_GETRULE;
+    let len = (HDR + NFGEN) as u32;
+    len.to_ne_bytes()
+        .into_iter()
+        .chain(kind.to_ne_bytes())
+        .chain((NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes())
+        .chain(seq.to_ne_bytes())
+        .chain(0u32.to_ne_bytes())
+        .chain([ALL_FAMILIES, 0, 0, 0])
+        .collect()
+}
+
+fn text(value: &[u8]) -> String {
+    String::from_utf8_lossy(value.split(|b| *b == 0).next().unwrap_or(&[])).into_owned()
+}
+
+/// Тело одного `NFT_MSG_NEWRULE` дампа (после заголовка netlink) — в правило. Без таблицы или
+/// цепочки правило не строится: назвать занявшего было бы нечем.
+pub(crate) fn rule_of(body: &[u8]) -> Option<Seen> {
+    let family = *body.first()?;
+    let parts: Vec<(u16, &[u8])> = attrs(body.get(NFGEN..)?).collect();
+    let find = |kind: u16| parts.iter().find(|(k, _)| *k == kind).map(|(_, v)| *v);
+    let program: Vec<Read> = find(NFTA_RULE_EXPRESSIONS)
+        .map(|list| {
+            attrs(list)
+                .filter(|(k, _)| *k == NFTA_LIST_ELEM)
+                .map(|(_, element)| decoded(element))
+                .collect()
+        })
+        .unwrap_or_default();
+    let handle = find(NFTA_RULE_HANDLE)
+        .and_then(|v| {
+            be32_at(v, 0)
+                .zip(be32_at(v, 4))
+                .map(|(hi, lo)| u64::from(hi) << 32 | u64::from(lo))
+        })
+        .unwrap_or(0);
+    Some(Seen {
+        family,
+        table: find(NFTA_RULE_TABLE).map(text)?,
+        chain: find(NFTA_RULE_CHAIN).map(text)?,
+        handle,
+        footprint: footprint(&program),
+        unknown: program
+            .iter()
+            .filter_map(|read| match read {
+                Read::Unknown(name) => Some(name.clone()),
+                Read::Known(_) => None,
+            })
+            .collect(),
+    })
+}
+
+/// Порция ответа на дамп — правилами.
+pub(crate) fn portion(buffer: &[u8]) -> Portion<Seen> {
+    portion_of(buffer, |kind, body| match kind & 0xff {
+        NFT_MSG_NEWRULE => rule_of(body),
+        _other_message => None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::expr::{CmpOp, CtKey, Expr, MetaKey, Reg};
+    use super::super::footprint::{own, Word};
+    use super::super::model::{Chain, Condition, Family, Hook, Label, Log, Nfproto, Rule};
+    use super::*;
+    use crate::netlink::{nested, tlv};
+
+    fn chain() -> Chain {
+        Chain {
+            family: Family::Inet,
+            table: "observe".into(),
+            name: "heads".into(),
+            hook: Hook::Output,
+            priority: -150,
+        }
+    }
+
+    fn label(bit: u8) -> Label {
+        Label::new(bit).unwrap_or_else(|| unreachable!("{bit} < 128"))
+    }
+
+    fn built(rule: Result<Rule, super::super::model::Unbuilt>) -> Rule {
+        rule.unwrap_or_else(|why| unreachable!("правило строится: {why:?}"))
+    }
+
+    /// Сообщение дампа с правилом `program` — каким его шлёт ядро.
+    fn dumped(program: &[Expr]) -> Vec<u8> {
+        let body: Vec<u8> = [1u8, 0, 0, 0]
+            .into_iter()
+            .chain(tlv(NFTA_RULE_TABLE, b"t\0"))
+            .chain(tlv(NFTA_RULE_CHAIN, b"c\0"))
+            .chain(tlv(NFTA_RULE_HANDLE, &7u64.to_be_bytes()))
+            .chain(nested(
+                NFTA_RULE_EXPRESSIONS,
+                &program.iter().flat_map(Expr::encoded).collect::<Vec<u8>>(),
+            ))
+            .collect();
+        let len = (HDR + body.len()) as u32;
+        len.to_ne_bytes()
+            .into_iter()
+            .chain(((NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWRULE).to_ne_bytes())
+            .chain(0u16.to_ne_bytes())
+            .chain(1u32.to_ne_bytes())
+            .chain(0u32.to_ne_bytes())
+            .chain(body)
+            .collect()
+    }
+
+    fn seen(program: &[Expr]) -> Seen {
+        match portion(&dumped(program)) {
+            Portion::More(rules) | Portion::Done(rules) => rules
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| unreachable!("правило в дампе")),
+            Portion::Failed(code) => unreachable!("отказ {code}"),
+        }
+    }
+
+    /// ЗАКОН ОБРАТИМОСТИ: всякое выражение словаря, закодированное, читается обратно — тем же
+    /// выражением, если разбор его понимает, и своим именем, если нет; правило — со своей таблицей,
+    /// цепочкой и номером.
+    #[test]
+    fn what_we_build_reads_back() {
+        let heads = built(Rule::new(
+            &chain(),
+            vec![
+                Condition::Nfproto(Nfproto::Ipv4),
+                Condition::Counted {
+                    counter: super::super::model::Counter::Bytes,
+                    dir: super::super::expr::CtDir::Original,
+                    range: 1..=214_272,
+                },
+                Condition::Unlabeled(label(100)),
+            ],
+            Some(Log {
+                group: 110,
+                prefix: None,
+            }),
+            None,
+        ));
+        let marking = built(Rule::labelling(
+            &chain(),
+            vec![],
+            label(101),
+            Some(super::super::expr::Verdict::Return),
+        ));
+        [heads, marking, Rule::waking(&chain(), label(100))]
+            .iter()
+            .for_each(|rule| {
+                rule.program.iter().for_each(|expr| {
+                    let element: Vec<u8> = attrs(&expr.encoded())
+                        .next()
+                        .map(|(_, body)| body.to_vec())
+                        .unwrap_or_default();
+                    let read = decoded(&element);
+                    let understood = matches!(&read, Read::Known(e) if e == expr);
+                    let named = matches!(&read, Read::Unknown(n) if n == expr.name());
+                    assert!(understood || named, "{expr:?} → {read:?}");
+                });
+                let seen = seen(&rule.program);
+                assert_eq!(
+                    (seen.family, seen.table.as_str(), seen.chain.as_str()),
+                    (1, "t", "c")
+                );
+                assert_eq!(seen.handle, 7);
+                assert_eq!(
+                    seen.footprint,
+                    own(&rule.program),
+                    "след чужой мерой — тот же"
+                );
+            });
+    }
+
+    /// След своих правил: голова читает ровно разряд 100 карты меток, метка выхода пишет ровно 101,
+    /// будильник пишет 100; меток пакета никто не трогает.
+    #[test]
+    fn our_rules_touch_exactly_their_bits() {
+        let heads = built(Rule::new(
+            &chain(),
+            vec![Condition::Unlabeled(label(100))],
+            None,
+            None,
+        ));
+        let marking = built(Rule::labelling(&chain(), vec![], label(101), None));
+        let waking = Rule::waking(&chain(), label(100));
+        let labels = |rule: &Rule| own(&rule.program).of(Word::Labels);
+        assert_eq!((labels(&heads).read, labels(&heads).write), (1 << 100, 0));
+        assert_eq!(
+            (labels(&marking).read, labels(&marking).write),
+            (0, 1 << 101)
+        );
+        assert_eq!(labels(&waking).write, 1 << 100);
+        assert!([heads, marking, waking]
+            .iter()
+            .all(|rule| own(&rule.program).of(Word::Mark) == Default::default()));
+    }
+
+    fn mark(dreg: Reg) -> Expr {
+        Expr::Meta {
+            key: MetaKey::Mark,
+            dreg,
+        }
+    }
+
+    fn masked(mask: u32, xor: u32) -> Expr {
+        Expr::Bitwise {
+            sreg: Reg::Slot(0),
+            dreg: Reg::Slot(0),
+            mask: mask.to_ne_bytes().to_vec(),
+            xor: xor.to_ne_bytes().to_vec(),
+        }
+    }
+
+    fn set_mark() -> Expr {
+        Expr::MetaSet {
+            key: MetaKey::Mark,
+            sreg: Reg::Slot(0),
+        }
+    }
+
+    /// Чужие правила — какими их пишет `nft`. zapret: `meta mark and 0x40000000 == 0` — чтение
+    /// разряда 30. Метка в младшем байте: `meta mark set meta mark and 0xffffff00 or 0x6e` — запись
+    /// разрядов 0..7, чтение прочих. Метка словом: `meta mark set 0x6e` — запись всех 32.
+    #[test]
+    fn foreign_marks_are_read_by_their_slices() {
+        let zapret = seen(&[
+            mark(Reg::Slot(0)),
+            masked(0x4000_0000, 0),
+            Expr::Cmp {
+                sreg: Reg::Slot(0),
+                op: CmpOp::Eq,
+                data: 0u32.to_ne_bytes().to_vec(),
+            },
+        ]);
+        assert_eq!(zapret.footprint.of(Word::Mark).read, 1 << 30);
+        assert_eq!(zapret.footprint.of(Word::Mark).write, 0);
+        let slice = seen(&[mark(Reg::Slot(0)), masked(0xffff_ff00, 0x6e), set_mark()]);
+        assert_eq!(slice.footprint.of(Word::Mark).write, 0xff);
+        let whole = seen(&[
+            Expr::Load {
+                dreg: Reg::Slot(0),
+                data: 0x6eu32.to_ne_bytes().to_vec(),
+            },
+            set_mark(),
+        ]);
+        assert_eq!(whole.footprint.of(Word::Mark).write, u128::from(u32::MAX));
+        assert!(!slice.footprint.commutes_with(&whole.footprint));
+        assert!(
+            slice.footprint.commutes_with(&zapret.footprint),
+            "0..7 против 30"
+        );
+        assert!(
+            !whole.footprint.commutes_with(&zapret.footprint),
+            "слово против 30"
+        );
+        let ct = seen(&[
+            Expr::Ct {
+                key: CtKey::Mark,
+                dir: None,
+                dreg: Reg::Slot(0),
+            },
+            masked(0xff00_0000, 0),
+            Expr::Cmp {
+                sreg: Reg::Slot(0),
+                op: CmpOp::Neq,
+                data: 0u32.to_ne_bytes().to_vec(),
+            },
+        ]);
+        assert_eq!(ct.footprint.of(Word::CtMark).read, 0xff00_0000);
+    }
+
+    /// Незнакомое выражение — запас, а не недосчёт: оно читает всё, что в регистрах от слов, и
+    /// затирает регистры, так что запись метки после него — всем словом.
+    #[test]
+    fn an_unknown_expression_is_taken_with_reserve() {
+        let unknown = |name: &str| -> Vec<u8> {
+            nested(NFTA_LIST_ELEM, &tlv(1, format!("{name}\0").as_bytes()))
+        };
+        let program: Vec<u8> = [mark(Reg::Slot(0)), masked(0xffff_ff00, 0x6e)]
+            .iter()
+            .flat_map(Expr::encoded)
+            .chain(unknown("numgen"))
+            .chain(set_mark().encoded())
+            .collect();
+        let elements: Vec<Read> = attrs(&program)
+            .map(|(_, element)| decoded(element))
+            .collect();
+        let touch = footprint(&elements).of(Word::Mark);
+        assert_eq!(touch.read, 0xffff_ff00, "прочитано то, что лежало от слова");
+        assert_eq!(
+            touch.write,
+            u128::from(u32::MAX),
+            "после незнакомого — всё слово"
+        );
+    }
+}

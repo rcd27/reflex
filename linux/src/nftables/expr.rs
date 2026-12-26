@@ -38,22 +38,61 @@ impl Reg {
             },
         }
     }
+
+    /// Регистр по номеру ядра — обратно [`Reg::code`]: старый 128-битный `NFT_REG_1..4` есть
+    /// слоты 0, 4, 8, 12; `NFT_REG32_00..15` — слоты 0..15.
+    fn of(code: u32) -> Option<Reg> {
+        match code {
+            0 => Some(Reg::Verdict),
+            1..=4 => Some(Reg::Slot(((code - 1) * 4) as u8)),
+            8..=23 => Some(Reg::Slot((code - 8) as u8)),
+            _unknown => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MetaKey {
+    /// Метка пакета (`skb->mark`), 4 байта в порядке хоста.
+    Mark = 3,
     Nfproto = 15,
     L4proto = 16,
+}
+
+impl MetaKey {
+    fn of(code: u32) -> Option<MetaKey> {
+        match code {
+            3 => Some(MetaKey::Mark),
+            15 => Some(MetaKey::Nfproto),
+            16 => Some(MetaKey::L4proto),
+            _unmodelled => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CtKey {
     Direction = 1,
+    /// Марка записи (`ct mark`), 4 байта в порядке хоста.
+    Mark = 3,
     /// Битовая карта меток записи (`ct label`), 16 байт — порядок по ядру и google/nftables
     /// `expr/ct.go`.
     Labels = 13,
     Packets = 14,
     Bytes = 15,
+}
+
+impl CtKey {
+    fn of(code: u32) -> Option<CtKey> {
+        match code {
+            1 => Some(CtKey::Direction),
+            3 => Some(CtKey::Mark),
+            13 => Some(CtKey::Labels),
+            14 => Some(CtKey::Packets),
+            15 => Some(CtKey::Bytes),
+            _unmodelled => None,
+        }
+    }
 }
 
 /// Направление записи conntrack: исходное — от открывшего, ответное — к нему.
@@ -66,9 +105,26 @@ pub enum CtDir {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CmpOp {
     Eq = 0,
-    /// Словарю пока не нужен; эталон живого `nft` (`range !=`) — нужен.
-    #[cfg(test)]
+    /// Словарь сам не строит; нужен эталону живого `nft` (`range !=`) и чтению чужих правил.
     Neq = 1,
+    Lt = 2,
+    Lte = 3,
+    Gt = 4,
+    Gte = 5,
+}
+
+impl CmpOp {
+    fn of(code: u32) -> Option<CmpOp> {
+        match code {
+            0 => Some(CmpOp::Eq),
+            1 => Some(CmpOp::Neq),
+            2 => Some(CmpOp::Lt),
+            3 => Some(CmpOp::Lte),
+            4 => Some(CmpOp::Gt),
+            5 => Some(CmpOp::Gte),
+            _unknown => None,
+        }
+    }
 }
 
 /// Откуда отсчитывается смещение `payload`.
@@ -166,6 +222,11 @@ pub(crate) enum Expr {
         key: CtKey,
         sreg: Reg,
     },
+    /// Регистр — в поле пакета (`meta … set`, `NFTA_META_SREG`).
+    MetaSet {
+        key: MetaKey,
+        sreg: Reg,
+    },
 }
 
 fn be32(kind: u16, value: u32) -> Vec<u8> {
@@ -183,7 +244,7 @@ fn value(kind: u16, bytes: &[u8]) -> Vec<u8> {
 }
 
 impl Expr {
-    fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Expr::Meta { .. } => "meta",
             Expr::Cmp { .. } => "cmp",
@@ -198,6 +259,7 @@ impl Expr {
             Expr::Bitwise { .. } => "bitwise",
             Expr::Load { .. } => "immediate",
             Expr::CtSet { .. } => "ct",
+            Expr::MetaSet { .. } => "meta",
         }
     }
 
@@ -285,6 +347,7 @@ impl Expr {
             .concat(),
             Expr::Load { dreg, data } => [be32(1, dreg.code()), value(2, data)].concat(),
             Expr::CtSet { key, sreg } => [be32(2, *key as u32), be32(4, sreg.code())].concat(),
+            Expr::MetaSet { key, sreg } => [be32(2, *key as u32), be32(3, sreg.code())].concat(),
             Expr::Immediate(verdict) => [
                 be32(1, Reg::Verdict.code()),
                 nested(
@@ -310,4 +373,119 @@ impl Expr {
             .concat(),
         )
     }
+}
+
+/// Выражение правила, как его отдало ядро: понятое словарём — значением языка, прочее — своим
+/// именем. Незнакомое не теряется и не угадывается: судящий чужое правило обязан знать, что в нём
+/// есть то, чего он не понимает.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Read {
+    Known(Expr),
+    Unknown(String),
+}
+
+fn be32_of(attrs: &[(u16, &[u8])], kind: u16) -> Option<u32> {
+    attrs
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .and_then(|(_, v)| crate::netlink::be32_at(v, 0))
+}
+
+fn reg_of(attrs: &[(u16, &[u8])], kind: u16) -> Option<Reg> {
+    be32_of(attrs, kind).and_then(Reg::of)
+}
+
+/// Байты `NFTA_DATA_VALUE` внутри атрибута `kind`.
+fn value_of(attrs: &[(u16, &[u8])], kind: u16) -> Option<Vec<u8>> {
+    attrs.iter().find(|(k, _)| *k == kind).and_then(|(_, v)| {
+        crate::netlink::attrs(v)
+            .find(|(k, _)| *k == NFTA_DATA_VALUE)
+            .map(|(_, value)| value.to_vec())
+    })
+}
+
+/// Вердикт `NFTA_DATA_VERDICT` внутри атрибута `kind`, если он из словаря.
+fn verdict_of(attrs: &[(u16, &[u8])], kind: u16) -> Option<Verdict> {
+    attrs
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .and_then(|(_, v)| crate::netlink::attrs(v).find(|(k, _)| *k == NFTA_DATA_VERDICT))
+        .and_then(|(_, v)| crate::netlink::attrs(v).find(|(k, _)| *k == NFTA_VERDICT_CODE))
+        .and_then(|(_, code)| crate::netlink::be32_at(code, 0))
+        .and_then(|code| match code as i32 {
+            0 => Some(Verdict::Drop),
+            1 => Some(Verdict::Accept),
+            -5 => Some(Verdict::Return),
+            _jump_or_queue => None,
+        })
+}
+
+/// Понятое из данных выражения с именем `name`. Разбирается то, что пишет или читает поля, о
+/// которых судит след правила, и то, чем они переносятся: `meta`, `ct`, `bitwise` (только
+/// маска-и-xor — сдвиги и операции со вторым регистром не понимаются), `cmp`, `immediate`.
+fn known(name: &str, attrs: &[(u16, &[u8])]) -> Option<Expr> {
+    match name {
+        "meta" => {
+            let key = be32_of(attrs, 2).and_then(MetaKey::of)?;
+            match (reg_of(attrs, 1), reg_of(attrs, 3)) {
+                (Some(dreg), None) => Some(Expr::Meta { key, dreg }),
+                (None, Some(sreg)) => Some(Expr::MetaSet { key, sreg }),
+                (Some(_), Some(_)) | (None, None) => None,
+            }
+        }
+        "ct" => {
+            let key = be32_of(attrs, 2).and_then(CtKey::of)?;
+            let dir = attrs
+                .iter()
+                .find(|(k, _)| *k == 3)
+                .and_then(|(_, v)| v.first())
+                .map(|d| match d {
+                    0 => CtDir::Original,
+                    _reply => CtDir::Reply,
+                });
+            match (reg_of(attrs, 1), reg_of(attrs, 4)) {
+                (Some(dreg), None) => Some(Expr::Ct { key, dir, dreg }),
+                (None, Some(sreg)) => Some(Expr::CtSet { key, sreg }),
+                (Some(_), Some(_)) | (None, None) => None,
+            }
+        }
+        "bitwise" => match be32_of(attrs, 6).unwrap_or(0) {
+            0 => Some(Expr::Bitwise {
+                sreg: reg_of(attrs, 1)?,
+                dreg: reg_of(attrs, 2)?,
+                mask: value_of(attrs, 4)?,
+                xor: value_of(attrs, 5)?,
+            }),
+            _shift_or_second_register => None,
+        },
+        "cmp" => Some(Expr::Cmp {
+            sreg: reg_of(attrs, 1)?,
+            op: be32_of(attrs, 2).and_then(CmpOp::of)?,
+            data: value_of(attrs, 3)?,
+        }),
+        "immediate" => match reg_of(attrs, 1)? {
+            Reg::Verdict => verdict_of(attrs, 2).map(Expr::Immediate),
+            dreg => value_of(attrs, 2).map(|data| Expr::Load { dreg, data }),
+        },
+        _unmodelled => None,
+    }
+}
+
+/// Элемент списка выражений — в прочитанное. Элемент без имени — незнакомое без имени: такого
+/// ядро не шлёт, но обрыв не должен становиться понятым.
+pub(crate) fn decoded(element: &[u8]) -> Read {
+    let parts: Vec<(u16, &[u8])> = crate::netlink::attrs(element).collect();
+    let name = parts
+        .iter()
+        .find(|(k, _)| *k == NFTA_EXPR_NAME)
+        .map(|(_, v)| {
+            String::from_utf8_lossy(v.split(|b| *b == 0).next().unwrap_or(&[])).into_owned()
+        })
+        .unwrap_or_default();
+    let data: Vec<(u16, &[u8])> = parts
+        .iter()
+        .find(|(k, _)| *k == NFTA_EXPR_DATA)
+        .map(|(_, v)| crate::netlink::attrs(v).collect())
+        .unwrap_or_default();
+    known(&name, &data).map_or(Read::Unknown(name), Read::Known)
 }

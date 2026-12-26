@@ -40,6 +40,9 @@ pub enum NftError {
     },
     Send(i32),
     Recv(i32),
+    /// Ядро отказало в просьбе — его кодом (`EPERM` без `CAP_NET_ADMIN`): не поломка приёма, а
+    /// ответ.
+    Denied(i32),
     /// Ядро не применило пачку — почему: отвергнуто своё сообщение или фиксация, а пачка
     /// атомарна.
     Refused(Vec<Refusal>),
@@ -284,6 +287,67 @@ impl Room {
                 receive,
             )?,
         })
+    }
+}
+
+/// Все правила машины — всех таблиц и семейств, своих и чужих, — со следом в метках. Сокет свой,
+/// на один дамп: владельца не нужно, читать правила ядро даёт и без `CAP_NET_ADMIN` в своём
+/// пространстве имён. Ответ узнаётся по номеру просьбы; конец объявляет ядро (`NLMSG_DONE`).
+pub fn ruleset() -> Result<Vec<super::ruleset::Seen>, NftError> {
+    const SEQ: u32 = 1;
+    let raw = unsafe { socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_NETFILTER) };
+    let fd = match raw < 0 {
+        true => Err(NftError::Socket(errno())),
+        // Свежий дескриптор от `socket`, ничей больше.
+        false => Ok(unsafe { OwnedFd::from_raw_fd(raw) }),
+    }?;
+    let asked = super::ruleset::request(SEQ);
+    match unsafe {
+        send(
+            fd.as_raw_fd(),
+            asked.as_ptr() as *const c_void,
+            asked.len(),
+            0,
+        )
+    } {
+        below if below < 0 => Err(NftError::Send(errno())),
+        _sent => Ok(()),
+    }?;
+    let read = std::iter::repeat_with(|| {
+        // Мутация живёт ровно здесь: ядру нужен буфер, в который оно пишет.
+        let mut buffer = vec![0u8; BUFFER];
+        match unsafe {
+            recv(
+                fd.as_raw_fd(),
+                buffer.as_mut_ptr() as *mut c_void,
+                BUFFER,
+                0,
+            )
+        } {
+            below if below < 0 => Err(NftError::Recv(errno())),
+            got => Ok(super::ruleset::portion(&crate::netlink::answering(
+                &buffer[..got as usize],
+                SEQ,
+            ))),
+        }
+    })
+    .try_fold(Vec::new(), |mut so_far, portion| match portion {
+        Err(e) => std::ops::ControlFlow::Break(Err(e)),
+        Ok(crate::netlink::Portion::Failed(code)) => {
+            std::ops::ControlFlow::Break(Err(NftError::Denied(code.saturating_neg())))
+        }
+        Ok(crate::netlink::Portion::Done(last)) => {
+            so_far.extend(last);
+            std::ops::ControlFlow::Break(Ok(so_far))
+        }
+        Ok(crate::netlink::Portion::More(more)) => {
+            so_far.extend(more);
+            std::ops::ControlFlow::Continue(so_far)
+        }
+    });
+    match read {
+        std::ops::ControlFlow::Break(done) => done,
+        std::ops::ControlFlow::Continue(endless) => Ok(endless),
     }
 }
 
