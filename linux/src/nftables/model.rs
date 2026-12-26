@@ -234,6 +234,14 @@ impl Absent {
             tuple,
         })
     }
+
+    pub(crate) fn set(&self) -> &str {
+        &self.set
+    }
+
+    pub(crate) fn tuple(&self) -> &[Packet] {
+        &self.tuple
+    }
 }
 
 /// Семейство пакета (`meta nfproto`).

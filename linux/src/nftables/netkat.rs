@@ -32,7 +32,16 @@ pub(crate) enum Field {
     Label(u8),
     /// Бит метки пакета.
     Mark(u8),
+    /// Вердикт правила — псевдополе, как у перевода цепочек в NetKAT: правило с вердиктом есть
+    /// «если — то — иначе», а не `+`, и следующее правило судит пакет, только пока вердикта нет.
+    Verdict,
 }
+
+/// Значения псевдополя [`Field::Verdict`]: ноль — вердикта нет, пакет идёт дальше по цепочке.
+pub(crate) const CONTINUE: u64 = 0;
+pub(crate) const ACCEPT: u64 = 1;
+pub(crate) const DROP: u64 = 2;
+pub(crate) const RETURN: u64 = 3;
 
 pub(crate) type Packet = BTreeMap<Field, u64>;
 
@@ -142,22 +151,24 @@ pub(crate) fn equivalent(p: &Policy, q: &Policy, domain: &[Packet]) -> bool {
     })
 }
 
-/// Все пакеты над полями `fields` со значениями `values`.
-pub(crate) fn domain(fields: &[Field], values: &[u64]) -> Vec<Packet> {
-    fields.iter().fold(vec![Packet::new()], |packets, field| {
-        packets
-            .iter()
-            .flat_map(|packet| {
-                values.iter().map(move |v| {
-                    packet
-                        .iter()
-                        .map(|(f, x)| (*f, *x))
-                        .chain(std::iter::once((*field, *v)))
-                        .collect()
+/// Все пакеты над полями — у каждого поля свои значения.
+pub(crate) fn domain(fields: &[(Field, Vec<u64>)]) -> Vec<Packet> {
+    fields
+        .iter()
+        .fold(vec![Packet::new()], |packets, (field, values)| {
+            packets
+                .iter()
+                .flat_map(|packet| {
+                    values.iter().map(move |v| {
+                        packet
+                            .iter()
+                            .map(|(f, x)| (*f, *x))
+                            .chain(std::iter::once((*field, *v)))
+                            .collect()
+                    })
                 })
-            })
-            .collect()
-    })
+                .collect()
+        })
 }
 
 #[cfg(test)]
@@ -169,7 +180,7 @@ mod tests {
     const VALUES: [u64; 3] = [0, 1, 2];
 
     fn packets() -> Vec<Packet> {
-        domain(&[F, G], &VALUES)
+        domain(&[(F, VALUES.to_vec()), (G, VALUES.to_vec())])
     }
 
     fn test(field: Field, v: u64) -> Policy {
