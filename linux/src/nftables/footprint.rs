@@ -62,6 +62,12 @@ pub struct Touch {
 pub struct Footprint(BTreeMap<Word, Touch>);
 
 impl Footprint {
+    /// След одного слова — так потребитель описывает занятость, которую он знает не из правил
+    /// nf_tables (маска `fwmark` правила политики, разряды, отданные ему средой).
+    pub fn touching(word: Word, touch: Touch) -> Footprint {
+        Footprint::default().touched(word, touch)
+    }
+
     pub fn of(&self, word: Word) -> Touch {
         self.0.get(&word).copied().unwrap_or_default()
     }
