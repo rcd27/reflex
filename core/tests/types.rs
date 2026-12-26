@@ -196,7 +196,10 @@ fn ipv4_without_declared_length_is_the_whole_buffer() {
 #[test]
 fn ipv4_whose_length_is_shorter_than_its_header_is_no_packet() {
     assert!(Ipv4Packet::parse(&ipv4_with(5, 19, 10)).is_none());
-    assert!(Ipv4Packet::parse(&ipv4_with(4, 40, 20)).is_none(), "IHL меньше 5");
+    assert!(
+        Ipv4Packet::parse(&ipv4_with(4, 40, 20)).is_none(),
+        "IHL меньше 5"
+    );
 }
 
 /// Тотальность: на любом поле длины и IHL разбор отвечает значением, а не паникой, и нагрузка
@@ -234,7 +237,11 @@ fn udp_parse_is_total_over_its_length_field() {
         (0usize..=24).for_each(|body| {
             let raw = udp_with(declared, body);
             let parsed = UdpDatagram::parse(&raw, any, any, 0);
-            assert_eq!(parsed.is_none(), (1..8).contains(&declared), "длина {declared}");
+            assert_eq!(
+                parsed.is_none(),
+                (1..8).contains(&declared),
+                "длина {declared}"
+            );
         })
     })
 }
