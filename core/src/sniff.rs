@@ -945,6 +945,71 @@ mod tests {
         );
     }
 
+    fn after(heads: Vec<Head>) -> Sniff {
+        let at = Instant::now();
+        heads.into_iter().fold(Sniff::new(), |sniff, input| {
+            sniff.step(DetectorEvent::Packet { input, at }).0
+        })
+    }
+
+    /// Датаграммы без грамматики (не QUIC, не STUN) копятся до глубины `DEPTH`, не дальше: иначе
+    /// игра или DNS копировались бы до бюджета.
+    #[test]
+    fn datagrams_without_grammar_settle_at_depth() {
+        let noise = |n: u32| after((0..n).map(|_| Head::Datagram(vec![0; 20])).collect());
+        assert_eq!(
+            noise(DEPTH - 1).hearing(),
+            Hearing::Unrecognised {
+                datagrams: DEPTH - 1
+            }
+        );
+        assert_eq!(noise(DEPTH).hearing(), Hearing::Settled);
+    }
+
+    /// Склейка `CRYPTO`, переросшая приветствие, закрывает копилку датаграмм.
+    #[test]
+    fn a_crypto_pile_beyond_a_hello_closes() {
+        assert!(closed(
+            &Spliced::default().taken(0, &vec![0; tls::HELLO_MAX + 1]),
+            0
+        ));
+        assert!(!closed(&Spliced::default().taken(0, &[0; 10]), 0));
+    }
+
+    /// Сегменты до `SYN` (запись с середины) ждут не больше головы.
+    #[test]
+    fn segments_before_the_syn_never_hold_more_than_a_head() {
+        let early = after(
+            (0..(HEAD / 1000 + 4) as u32)
+                .map(|i| Head::Stream {
+                    seq: 1000 + i * 1000,
+                    bytes: vec![0; 1000],
+                })
+                .collect(),
+        );
+        let held: usize = match &early.gathered {
+            Gathered::Fresh { early } => early.iter().map(|(_, bytes)| bytes.len()).sum(),
+            Gathered::Stream(_)
+            | Gathered::Datagrams { .. }
+            | Gathered::Holed { .. }
+            | Gathered::Settled { .. } => usize::MAX,
+        };
+        assert!(held <= HEAD, "{held} > {HEAD}");
+    }
+
+    /// Сегмент с `seq` до начала потока — из другого разговора под тем же ключом: не кладётся.
+    #[test]
+    fn a_segment_before_the_start_is_not_placed() {
+        let sniff = after(vec![
+            Head::opened(999),
+            Head::Stream {
+                seq: 900,
+                bytes: vec![0x16; 50],
+            },
+        ]);
+        assert_eq!(sniff.hearing(), Hearing::Opened);
+    }
+
     /// Недочитанное приветствие — «ждать», не «молчит».
     #[test]
     fn half_a_hello_is_awaited() {
