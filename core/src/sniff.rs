@@ -14,7 +14,7 @@
 use crate::detector::{DetectorEvent, Ended};
 use crate::disclosure::{joined_with, Disclosed};
 use crate::mealy::Mealy;
-use crate::splice::by_offset;
+use crate::splice::Spliced;
 pub use crate::target::Target;
 use crate::tls::{self, Ech, HelloNeed};
 use crate::types::{TcpFlags, TcpSegment};
@@ -30,9 +30,11 @@ use crate::{http_proxy, quic, socks5, stun};
 /// «не TLS» навсегда.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Head {
-    /// `SYN` клиента: поток начнётся с `seq + 1`.
+    /// `SYN` клиента: поток начнётся с `seq + 1`. Данные в самом `SYN` (TCP Fast Open, RFC 7413) —
+    /// первые байты потока; выбросить их значило бы не назвать разговор никогда (ревью nevod#389).
     Opened {
         seq: u32,
+        bytes: Vec<u8>,
     },
     /// Сегмент потока; `seq` — номер его первого байта, по нему куски встают на место.
     Stream {
@@ -43,13 +45,24 @@ pub enum Head {
 }
 
 impl Head {
+    /// `SYN` без данных — так открывается почти всякий поток.
+    pub fn opened(seq: u32) -> Head {
+        Head::Opened {
+            seq,
+            bytes: Vec::new(),
+        }
+    }
+
     /// Сегмент клиента — в голову: `SYN` без `ACK` открывает поток, сегмент с данными его несёт,
     /// прочее (чистые подтверждения) головы не несёт. Одна проекция на всех краёв: правило «что
     /// считать открытием», выведенное каждым у себя, разошлось бы молча.
     pub fn of_segment(segment: TcpSegment) -> Option<Head> {
         let opens = segment.flags.contains(TcpFlags::SYN) && !segment.flags.contains(TcpFlags::ACK);
         match (opens, segment.payload.is_empty()) {
-            (true, _) => Some(Head::Opened { seq: segment.seq }),
+            (true, _) => Some(Head::Opened {
+                seq: segment.seq,
+                bytes: segment.payload,
+            }),
             (false, false) => Some(Head::Stream {
                 seq: segment.seq,
                 bytes: segment.payload,
@@ -194,25 +207,59 @@ fn joined(known: Heard, said: Heard) -> Heard {
 const DEPTH: u32 = 16;
 
 /// Что копится, пока разговор не назвался. Режимы с разными данными, не `Option`.
+///
+/// Узнанное живёт состоянием и не выводится заново (nevod#389): склеенный поток — [`Spliced`],
+/// разобранный запрос прокси — [`Phase::Tunnel`], порог, раньше которого разбор не изменит
+/// вердикта, — `ready_at`. Выводить их на каждом сегменте из сырых кусков значило платить квадратом
+/// и терять узнанное за первой дырой.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Gathered {
-    Fresh,
-    /// Начало потока известно — первый байт за `SYN`.
-    Stream {
-        start: u32,
-        pieces: Vec<(u64, Vec<u8>)>,
+    /// Начала не видели. Сегменты, пришедшие раньше `SYN`, ждут его по своим `seq` — не больше
+    /// головы: порядок провода не обещан, и середина, пришедшая первой, не теряется.
+    Fresh {
+        early: Vec<(u32, Vec<u8>)>,
     },
+    /// Начало потока известно — первый байт за `SYN`.
+    Stream(Stream),
     Datagrams {
-        crypto: Vec<(u64, Vec<u8>)>,
+        crypto: Spliced,
         seen: u32,
     },
-    /// Копилка закрыта без головы — за пределом, где недостающего уже не будет.
+    /// Копилка закрыта без головы — за пределом, где недостающего уже не будет. Начало потока
+    /// помнится: `SYN` с другим началом — уже другой разговор.
     Holed {
+        start: Option<u32>,
         heard: usize,
         held: usize,
     },
     /// Сниф сказал всё, что мог: дальше идут данные, а не голова.
-    Settled,
+    Settled {
+        start: Option<u32>,
+    },
+}
+
+/// Поток, чьё начало известно.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stream {
+    start: u32,
+    spliced: Spliced,
+    phase: Phase,
+    /// Длина склеенного, раньше которой новый разбор вердикта не изменит.
+    ready_at: usize,
+}
+
+/// Что из головы уже узнано.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Phase {
+    /// Вид провода ещё не решён; у HTTP — до какого байта конец заголовков уже искали.
+    Head { scanned: usize },
+    /// Запрос прокси разобран: вид провода, адресат и где начинается внутренний поток. Дальше
+    /// слушается только внутреннее приветствие — запрос не перечитывается.
+    Tunnel {
+        wire: Wire,
+        target: Option<Target>,
+        inner: usize,
+    },
 }
 
 /// Сниф одного разговора. Ведёт его [`crate::flow_table::FlowTable`] по ключу разговора.
@@ -226,7 +273,7 @@ impl Sniff {
     pub fn new() -> Self {
         Sniff {
             heard: unheard(),
-            gathered: Gathered::Fresh,
+            gathered: Gathered::Fresh { early: Vec::new() },
         }
     }
 
@@ -237,26 +284,26 @@ impl Sniff {
     /// Сколько разговора дослушано — «не дослушали» отдельно от «молчит».
     pub fn hearing(&self) -> Hearing {
         match &self.gathered {
-            Gathered::Fresh => Hearing::Unopened,
-            Gathered::Stream { pieces, .. } => match pieces.is_empty() {
-                true => Hearing::Opened,
-                false => Hearing::Midway {
-                    heard: by_offset(pieces).len(),
-                    held: stored(pieces),
+            Gathered::Fresh { .. } => Hearing::Unopened,
+            Gathered::Stream(stream) => match stream.spliced.held() {
+                0 => Hearing::Opened,
+                held => Hearing::Midway {
+                    heard: stream.spliced.glued().len(),
+                    held,
                 },
             },
-            Gathered::Datagrams { crypto, seen } => match crypto.is_empty() {
-                true => Hearing::Unrecognised { datagrams: *seen },
-                false => Hearing::Midway {
-                    heard: by_offset(crypto).len(),
-                    held: stored(crypto),
+            Gathered::Datagrams { crypto, seen } => match crypto.held() {
+                0 => Hearing::Unrecognised { datagrams: *seen },
+                held => Hearing::Midway {
+                    heard: crypto.glued().len(),
+                    held,
                 },
             },
-            Gathered::Holed { heard, held } => Hearing::Holed {
+            Gathered::Holed { heard, held, .. } => Hearing::Holed {
                 heard: *heard,
                 held: *held,
             },
-            Gathered::Settled => Hearing::Settled,
+            Gathered::Settled { .. } => Hearing::Settled,
         }
     }
 }
@@ -280,8 +327,12 @@ impl Mealy for Sniff {
     fn step(self, input: DetectorEvent<Head>) -> (Self, Option<Heard>, ()) {
         match input {
             DetectorEvent::Packet { input, .. } => {
-                let (gathered, said) = gather(self.gathered, input);
-                let heard = joined(self.heard.clone(), said);
+                let (gathered, said, renewed) = gather(self.gathered, input);
+                // Другой разговор под тем же ключом знания прежнего не наследует.
+                let heard = match renewed {
+                    true => said,
+                    false => joined(self.heard.clone(), said),
+                };
                 let grew = (heard != self.heard).then(|| heard.clone());
                 (Sniff { heard, gathered }, grew, ())
             }
@@ -292,78 +343,198 @@ impl Mealy for Sniff {
     }
 }
 
-/// Голова в копилку и что из копилки уже читается.
-fn gather(gathered: Gathered, head: Head) -> (Gathered, Heard) {
-    match (gathered, head) {
-        (closed @ (Gathered::Settled | Gathered::Holed { .. }), _) => (closed, unheard()),
-        (Gathered::Fresh, Head::Opened { seq }) => stream(seq.wrapping_add(1), Vec::new()),
-        // Сегмент без виденного начала: о голове не сказано ничего, и это слепота, а не молчание
-        // разговора, — знание остаётся ⊥.
-        (Gathered::Fresh, Head::Stream { .. }) => (Gathered::Fresh, unheard()),
-        (Gathered::Stream { start, pieces }, Head::Stream { seq, bytes }) => {
-            stream(start, placed(pieces, start, seq, bytes))
+/// Начало потока, которое помнит копилка.
+fn started(gathered: &Gathered) -> Option<u32> {
+    match gathered {
+        Gathered::Stream(stream) => Some(stream.start),
+        Gathered::Holed { start, .. } | Gathered::Settled { start } => *start,
+        Gathered::Fresh { .. } | Gathered::Datagrams { .. } => None,
+    }
+}
+
+/// Голова в копилку и что из копилки уже читается; третье — начался ли другой разговор.
+fn gather(gathered: Gathered, head: Head) -> (Gathered, Heard, bool) {
+    let other = match &head {
+        Head::Opened { seq, .. } => started(&gathered).is_some_and(|s| s != seq.wrapping_add(1)),
+        Head::Stream { .. } | Head::Datagram(_) => false,
+    };
+    let (gathered, heard) = match (gathered, head) {
+        // `SYN` с другим началом — другой разговор под тем же ключом (новый ISN): копилка заново.
+        (_, Head::Opened { seq, bytes }) if other => opened(seq, bytes, Vec::new()),
+        (Gathered::Fresh { early }, Head::Opened { seq, bytes }) => opened(seq, bytes, early),
+        // Сегмент без виденного начала ждёт `SYN`; знание остаётся ⊥ — это слепота, а не молчание.
+        (Gathered::Fresh { early }, Head::Stream { seq, bytes }) => (
+            Gathered::Fresh {
+                early: waits(early, seq, bytes),
+            },
+            unheard(),
+        ),
+        (closed @ (Gathered::Settled { .. } | Gathered::Holed { .. }), _) => (closed, unheard()),
+        (Gathered::Stream(stream), Head::Stream { seq, bytes }) => {
+            judged(stream.placed(seq, &bytes))
         }
-        // Повтор `SYN`: начало то же.
-        (kept @ Gathered::Stream { .. }, Head::Opened { .. }) => (kept, unheard()),
-        (Gathered::Fresh, Head::Datagram(datagram)) => datagrams(Vec::new(), 0, &datagram),
+        // Повтор `SYN` того же начала: его данные (TFO) — на своё место.
+        (Gathered::Stream(stream), Head::Opened { seq, bytes }) => {
+            judged(stream.placed(seq.wrapping_add(1), &bytes))
+        }
+        (Gathered::Fresh { .. }, Head::Datagram(datagram)) => {
+            datagrams(Spliced::default(), 0, &datagram)
+        }
         (Gathered::Datagrams { crypto, seen }, Head::Datagram(datagram)) => {
             datagrams(crypto, seen, &datagram)
         }
         // Поток и датаграмма под одним ключом — ключ спутан у вызывающего; копилку не трогаем.
-        (kept @ Gathered::Stream { .. }, Head::Datagram(_))
+        (kept @ Gathered::Stream(_), Head::Datagram(_))
         | (kept @ Gathered::Datagrams { .. }, Head::Stream { .. })
         | (kept @ Gathered::Datagrams { .. }, Head::Opened { .. }) => (kept, unheard()),
+    };
+    (gathered, heard, other)
+}
+
+/// Сегмент до `SYN` — в ожидание, пока ждущих меньше головы: дальше середина не голова.
+fn waits(early: Vec<(u32, Vec<u8>)>, seq: u32, bytes: Vec<u8>) -> Vec<(u32, Vec<u8>)> {
+    let held: usize = early.iter().map(|(_, b)| b.len()).sum();
+    match held + bytes.len() <= HEAD {
+        true => early.into_iter().chain([(seq, bytes)]).collect(),
+        false => early,
     }
 }
 
-/// Сегмент на свой сдвиг от начала потока. До начала байтов потока не бывает — такой сегмент
-/// чужой (`seq` из другого разговора под тем же ключом) и не кладётся.
-fn placed(
-    pieces: Vec<(u64, Vec<u8>)>,
-    start: u32,
-    seq: u32,
-    bytes: Vec<u8>,
-) -> Vec<(u64, Vec<u8>)> {
-    let offset = seq.wrapping_sub(start);
-    match offset < u32::MAX / 2 {
-        true => pieces.into_iter().chain([(offset as u64, bytes)]).collect(),
-        false => pieces,
+/// Поток открыт `SYN` с началом `seq + 1`: его данные (TFO) — с нуля, ждавшие — на свои места.
+fn opened(seq: u32, bytes: Vec<u8>, early: Vec<(u32, Vec<u8>)>) -> (Gathered, Heard) {
+    let start = seq.wrapping_add(1);
+    let fresh = Stream {
+        start,
+        spliced: Spliced::default(),
+        phase: Phase::Head { scanned: 0 },
+        ready_at: 0,
+    };
+    judged(
+        std::iter::once((start, bytes))
+            .chain(early)
+            .fold(fresh, |stream, (seq, bytes)| stream.placed(seq, &bytes)),
+    )
+}
+
+impl Stream {
+    /// Сегмент на свой сдвиг от начала. До начала байтов потока не бывает — такой сегмент чужой
+    /// (`seq` из другого разговора под тем же ключом) и не кладётся.
+    fn placed(self, seq: u32, bytes: &[u8]) -> Stream {
+        let offset = seq.wrapping_sub(self.start);
+        match offset < u32::MAX / 2 {
+            true => Stream {
+                spliced: self.spliced.taken(u64::from(offset), bytes),
+                ..self
+            },
+            false => self,
+        }
+    }
+
+    fn settled(&self, heard: Heard) -> (Gathered, Heard) {
+        (
+            Gathered::Settled {
+                start: Some(self.start),
+            },
+            heard,
+        )
     }
 }
 
-fn stream(start: u32, pieces: Vec<(u64, Vec<u8>)>) -> (Gathered, Heard) {
-    let glued = by_offset(&pieces);
-    match glued.first() {
-        Some(&socks5::VERSION) => socks(start, pieces, &glued),
-        // Метод HTTP — заглавные латинские; первый байт TLS (0x16) и SOCKS (0x05) — не они.
-        Some(first) if first.is_ascii_uppercase() => http(start, pieces, &glued),
-        Some(_) | None => tls_stream(start, pieces, &glued),
+/// Разбор — только когда склеенное доросло до порога, раньше которого вердикт не изменится; иначе
+/// ждать (или закрыть копилку за головой).
+fn judged(stream: Stream) -> (Gathered, Heard) {
+    let len = stream.spliced.glued().len();
+    match (len > 0 && len >= stream.ready_at, stream.phase.clone()) {
+        (false, _) => waited(stream),
+        (true, Phase::Head { scanned }) => {
+            let first = stream.spliced.glued()[0];
+            match first {
+                socks5::VERSION => socks(stream),
+                // Метод HTTP — заглавные латинские; первый байт TLS (0x16) и SOCKS (0x05) — не они.
+                upper if upper.is_ascii_uppercase() => http(stream, scanned),
+                _tls_or_foreign => tls_stream(stream),
+            }
+        }
+        (
+            true,
+            Phase::Tunnel {
+                wire,
+                target,
+                inner,
+            },
+        ) => tunneled(stream, wire, target, inner),
     }
 }
 
-fn tls_stream(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
-    match tls::hello_need(glued) {
-        HelloNeed::Complete(record) => (
-            Gathered::Settled,
-            hello(&record, Disclosed::Spoken(Wire::Tls)),
-        ),
-        HelloNeed::NotHello | HelloNeed::Oversized { .. } => (Gathered::Settled, silent()),
-        HelloNeed::More { .. } => waiting(start, pieces, Wire::Tls),
+fn tls_stream(stream: Stream) -> (Gathered, Heard) {
+    match tls::hello_need(stream.spliced.glued()) {
+        HelloNeed::Complete(record) => stream.settled(hello(&record, Disclosed::Spoken(Wire::Tls))),
+        HelloNeed::NotHello | HelloNeed::Oversized { .. } => stream.settled(silent()),
+        HelloNeed::More { at_least } => waited(Stream {
+            ready_at: stream.spliced.glued().len() + at_least,
+            ..stream
+        }),
+    }
+}
+
+/// Вид провода, который уже ясен копилке: туннель — свой; голова — по первому байту.
+fn guessed(stream: &Stream) -> Option<Wire> {
+    match &stream.phase {
+        Phase::Tunnel { wire, .. } => Some(*wire),
+        Phase::Head { .. } => stream.spliced.glued().first().map(|first| match *first {
+            socks5::VERSION => Wire::Socks,
+            upper if upper.is_ascii_uppercase() => Wire::Http,
+            _tls_or_foreign => Wire::Tls,
+        }),
     }
 }
 
 /// Ждать продолжения либо, за головой грамматики, закрыть копилку: скоплено больше головы, а голова
-/// не сложилась — значит, дыра, которую не закроет ничто, и недостающего куска мы не увидим.
-fn waiting(start: u32, pieces: Vec<(u64, Vec<u8>)>, wire: Wire) -> (Gathered, Heard) {
-    match stored(&pieces) > head(wire) {
-        true => (
-            Gathered::Holed {
-                heard: by_offset(&pieces).len(),
-                held: stored(&pieces),
-            },
-            silent(),
-        ),
-        false => (Gathered::Stream { start, pieces }, unheard()),
+/// не сложилась — значит, дыра, которую не закроет ничто. Узнанное до дыры остаётся сказанным: у
+/// туннеля — вид провода и адресат, имя из запроса (ревью #389: домен `CONNECT` терялся за дырой в
+/// приветствии, потому что выводился заново).
+fn waited(stream: Stream) -> (Gathered, Heard) {
+    let limit = guessed(&stream).map_or(HEAD, head);
+    match stream.spliced.held() > limit {
+        true => {
+            let heard = match &stream.phase {
+                Phase::Tunnel { wire, target, .. } => {
+                    proxied(*wire, target.clone(), None, Ech::Absent)
+                }
+                Phase::Head { .. } => silent(),
+            };
+            (
+                Gathered::Holed {
+                    start: Some(stream.start),
+                    heard: stream.spliced.glued().len(),
+                    held: stream.spliced.held(),
+                },
+                heard,
+            )
+        }
+        false => (Gathered::Stream(stream), unheard()),
+    }
+}
+
+/// Знание о разговоре, отданном прокси: вид провода, адресат; имя — из запроса, а если там
+/// адрес — SNI приветствия следом.
+fn proxied(wire: Wire, target: Option<Target>, sni: Option<String>, ech: Ech) -> Heard {
+    let host = target
+        .as_ref()
+        .and_then(Target::name)
+        .map(str::to_owned)
+        .or(sni)
+        .map(|name| {
+            Disclosed::Spoken(Host {
+                name: name.into_boxed_str(),
+                ech,
+            })
+        })
+        .unwrap_or(Disclosed::Silent);
+    Heard {
+        wire: Disclosed::Spoken(wire),
+        host,
+        target: target.map_or(Disclosed::Silent, Disclosed::Spoken),
     }
 }
 
@@ -446,14 +617,15 @@ fn request(glued: &[u8], at: usize) -> Asked {
             None => return Asked::More,
             Some(&length) => {
                 let end = address + 1 + usize::from(length) + 2;
+                // Пустой домен — не адресат; IP-литерал в поле домена — адрес, а не имя (ревью
+                // #389: иначе он перебивал SNI приветствия).
                 let name = glued
                     .get(address + 1..address + 1 + usize::from(length))
-                    .and_then(|bytes| std::str::from_utf8(bytes).ok());
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .filter(|name| !name.is_empty());
                 (
-                    name.zip(port_at(end)).map(|(name, port)| Target::Name {
-                        name: name.into(),
-                        port,
-                    }),
+                    name.zip(port_at(end))
+                        .map(|(name, port)| Target::of(name, port)),
                     end,
                 )
             }
@@ -470,38 +642,92 @@ fn request(glued: &[u8], at: usize) -> Asked {
 /// Разговор, отданный SOCKS5-прокси: имя — адресат `CONNECT` либо SNI приветствия следом; ECH —
 /// из приветствия. Знание выдаётся, когда судимо приветствие: имя и признак рядом с ним — одно
 /// слово, и выдать имя раньше значило бы потом спорить с собой о признаке.
-fn socks(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
-    let proxied = Disclosed::Spoken(Wire::Socks);
-    match asked(glued) {
-        Asked::More => waiting(start, pieces, Wire::Socks),
-        Asked::Broken => (Gathered::Settled, silent()),
-        Asked::Other => (
-            Gathered::Settled,
-            Heard {
-                wire: proxied,
-                host: Disclosed::Silent,
-                target: Disclosed::Silent,
-            },
-        ),
+fn socks(stream: Stream) -> (Gathered, Heard) {
+    match asked(stream.spliced.glued()) {
+        // Запрос SOCKS короток (`SOCKS_ASKED_MAX`): перечитать его на росте дёшево.
+        Asked::More => waited(Stream {
+            ready_at: stream.spliced.glued().len() + 1,
+            ..stream
+        }),
+        Asked::Broken => stream.settled(silent()),
+        Asked::Other => stream.settled(Heard {
+            wire: Disclosed::Spoken(Wire::Socks),
+            host: Disclosed::Silent,
+            target: Disclosed::Silent,
+        }),
         Asked::Connect { target, end } => {
-            tunneled(start, pieces, &glued[end..], target, Wire::Socks)
+            let tunnel = Phase::Tunnel {
+                wire: Wire::Socks,
+                target: target.clone(),
+                inner: end,
+            };
+            tunneled(
+                Stream {
+                    phase: tunnel,
+                    ready_at: 0,
+                    ..stream
+                },
+                Wire::Socks,
+                target,
+                end,
+            )
         }
     }
+}
+
+/// Метод HTTP — заглавное слово до пробела не длиннее шестнадцати байт (длиннейший, `OPTIONS`, —
+/// семь): судится по началу, за постоянное время.
+fn method_ok(glued: &[u8]) -> bool {
+    let token: Vec<u8> = glued.iter().take(16).copied().collect();
+    let word = token.iter().take_while(|b| **b != b' ');
+    let spaced = token.contains(&b' ') || token.len() < 16;
+    spaced && word.clone().all(u8::is_ascii_uppercase)
 }
 
 /// Разговор, отданный HTTP-клиентом: `CONNECT` — туннель, как у SOCKS; запрос к ресурсу назван
 /// сразу (приветствия за ним нет). Адрес вместо имени — не имя: назовёт приветствие либо никто,
 /// а адресатом он остаётся.
-fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Heard) {
-    match http_proxy::asked(glued) {
-        http_proxy::Asked::More => waiting(start, pieces, Wire::Http),
-        http_proxy::Asked::NotHttp => tls_stream(start, pieces, glued),
-        http_proxy::Asked::Connect { target, end } => {
-            tunneled(start, pieces, &glued[end..], target, Wire::Http)
+///
+/// Конец заголовков ищется только в первых `HEAD_MAX` байтах и только среди новых: вердикт не
+/// зависит от того, как поток нарезан (ревью #389: одним куском 8,3 КБ — имя, кусками — молчание),
+/// и каждый байт просматривается один раз.
+fn http(stream: Stream, scanned: usize) -> (Gathered, Heard) {
+    let glued = stream.spliced.glued();
+    let window = &glued[..glued.len().min(http_proxy::HEAD_MAX + 4)];
+    let from = scanned.saturating_sub(3).min(window.len());
+    let end = window[from..]
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|at| from + at + 4);
+    match (end, method_ok(glued), glued.len() > http_proxy::HEAD_MAX) {
+        (_, false, _) | (None, true, true) => tls_stream(stream),
+        (None, true, false) => {
+            let scanned = window.len();
+            waited(Stream {
+                phase: Phase::Head { scanned },
+                ready_at: glued.len() + 1,
+                ..stream
+            })
         }
-        http_proxy::Asked::Resource { host, target } => (
-            Gathered::Settled,
-            Heard {
+        (Some(end), true, _) => match http_proxy::asked(&window[..end]) {
+            http_proxy::Asked::Connect { target, end } => {
+                let tunnel = Phase::Tunnel {
+                    wire: Wire::Http,
+                    target: target.clone(),
+                    inner: end,
+                };
+                tunneled(
+                    Stream {
+                        phase: tunnel,
+                        ready_at: 0,
+                        ..stream
+                    },
+                    Wire::Http,
+                    target,
+                    end,
+                )
+            }
+            http_proxy::Asked::Resource { host, target } => stream.settled(Heard {
                 wire: Disclosed::Spoken(Wire::Http),
                 host: host
                     .filter(|host| host.parse::<std::net::IpAddr>().is_err())
@@ -513,8 +739,10 @@ fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Hea
                     })
                     .unwrap_or(Disclosed::Silent),
                 target: target.map_or(Disclosed::Silent, Disclosed::Spoken),
-            },
-        ),
+            }),
+            // Заголовки кончились, а запрос не тот — не HTTP: судит приветствие.
+            http_proxy::Asked::NotHttp | http_proxy::Asked::More => tls_stream(stream),
+        },
     }
 }
 
@@ -522,51 +750,24 @@ fn http(start: u32, pieces: Vec<(u64, Vec<u8>)>, glued: &[u8]) -> (Gathered, Hea
 /// приветствия следом; ECH — из приветствия. Знание выдаётся, когда судимо приветствие: имя и
 /// признак рядом с ним — одно слово, и выдать имя раньше значило бы потом спорить с собой о
 /// признаке. Адресат — каким его написал клиент; неразборчивый (нет порта) — `Silent`.
-fn tunneled(
-    start: u32,
-    pieces: Vec<(u64, Vec<u8>)>,
-    inner: &[u8],
-    target: Option<Target>,
-    wire: Wire,
-) -> (Gathered, Heard) {
-    let proxied = Disclosed::Spoken(wire);
-    let domain = target.as_ref().and_then(Target::name).map(str::to_owned);
-    let aimed = target.map_or(Disclosed::Silent, Disclosed::Spoken);
-    let named = |sni: Option<String>, ech: Ech| {
-        domain
-            .clone()
-            .or(sni)
-            .map(|name| {
-                Disclosed::Spoken(Host {
-                    name: name.into_boxed_str(),
-                    ech,
-                })
-            })
-            .unwrap_or(Disclosed::Silent)
-    };
-    let settled = |host| {
-        (
-            Gathered::Settled,
-            Heard {
-                wire: proxied,
-                host,
-                target: aimed.clone(),
-            },
-        )
-    };
-    match tls::hello_need(inner) {
-        HelloNeed::Complete(record) => settled(named(
+fn tunneled(stream: Stream, wire: Wire, target: Option<Target>, inner: usize) -> (Gathered, Heard) {
+    let glued = stream.spliced.glued();
+    match tls::hello_need(glued.get(inner..).unwrap_or(&[])) {
+        HelloNeed::Complete(record) => stream.settled(proxied(
+            wire,
+            target,
             tls::sni(&record).map(|sni| sni.name),
             tls::ech(&record),
         )),
         // Данные пошли и это не приветствие: его не будет, ECH не предложен.
-        HelloNeed::NotHello | HelloNeed::Oversized { .. } => settled(named(None, Ech::Absent)),
-        HelloNeed::More { .. } => waiting(start, pieces, wire),
+        HelloNeed::NotHello | HelloNeed::Oversized { .. } => {
+            stream.settled(proxied(wire, target, None, Ech::Absent))
+        }
+        HelloNeed::More { at_least } => waited(Stream {
+            ready_at: glued.len().max(inner) + at_least,
+            ..stream
+        }),
     }
-}
-
-fn stored(pieces: &[(u64, Vec<u8>)]) -> usize {
-    pieces.iter().map(|(_, bytes)| bytes.len()).sum()
 }
 
 /// Имя и ECH из приветствия, вид провода — от зовущего (у QUIC он известен до приветствия).
@@ -586,15 +787,14 @@ fn hello(record: &[u8], wire: Disclosed<Wire>) -> Heard {
     }
 }
 
-fn datagrams(crypto: Vec<(u64, Vec<u8>)>, seen: u32, datagram: &[u8]) -> (Gathered, Heard) {
-    let crypto: Vec<(u64, Vec<u8>)> = crypto
+fn datagrams(crypto: Spliced, seen: u32, datagram: &[u8]) -> (Gathered, Heard) {
+    let crypto = quic::crypto_of(datagram)
         .into_iter()
-        .chain(quic::crypto_of(datagram))
-        .collect();
+        .fold(crypto, |crypto, (at, bytes)| crypto.taken(at, &bytes));
     let seen = seen + 1;
-    match (stun::carries(datagram), crypto.is_empty()) {
+    match (stun::carries(datagram), crypto.held() == 0) {
         (true, _) => (
-            Gathered::Settled,
+            Gathered::Settled { start: None },
             Heard {
                 wire: Disclosed::Spoken(Wire::Stun),
                 host: Disclosed::Silent,
@@ -604,7 +804,7 @@ fn datagrams(crypto: Vec<(u64, Vec<u8>)>, seen: u32, datagram: &[u8]) -> (Gather
         // Ни STUN, ни `Initial` пока не было: вид — не наш, пока не доказано обратное, а имя не
         // сказано, пока копилка открыта, — `Initial` вправе прийти позже.
         (false, true) => match closed(&crypto, seen) {
-            true => (Gathered::Settled, silent()),
+            true => (Gathered::Settled { start: None }, silent()),
             false => (
                 Gathered::Datagrams { crypto, seen },
                 Heard {
@@ -619,30 +819,32 @@ fn datagrams(crypto: Vec<(u64, Vec<u8>)>, seen: u32, datagram: &[u8]) -> (Gather
 }
 
 /// Копилка датаграмм закрыта: глубина перестановки вышла либо скоплено больше приветствия.
-fn closed(crypto: &[(u64, Vec<u8>)], seen: u32) -> bool {
-    seen >= DEPTH || stored(crypto) > tls::HELLO_MAX
+fn closed(crypto: &Spliced, seen: u32) -> bool {
+    seen >= DEPTH || crypto.held() > tls::HELLO_MAX
 }
 
 /// QUIC узнан по расшифрованному `Initial`; имя ждёт, пока склейка `CRYPTO` не наберёт длины
 /// приветствия, объявленной его заголовком, — не числа датаграмм: Chrome с ML-KEM кладёт
 /// приветствие в несколько `Initial`, Chaos Protection тасует фреймы.
-fn initials(crypto: Vec<(u64, Vec<u8>)>, seen: u32) -> (Gathered, Heard) {
+fn initials(crypto: Spliced, seen: u32) -> (Gathered, Heard) {
     let quic = Disclosed::Spoken(Wire::Quic);
     let unnamed = |host| Heard {
         wire: quic,
         host,
         target: Disclosed::Silent,
     };
-    match tls::message_need(&by_offset(&crypto)) {
-        HelloNeed::Complete(record) => (Gathered::Settled, hello(&record, quic)),
-        HelloNeed::NotHello | HelloNeed::Oversized { .. } => {
-            (Gathered::Settled, unnamed(Disclosed::Silent))
-        }
+    match tls::message_need(crypto.glued()) {
+        HelloNeed::Complete(record) => (Gathered::Settled { start: None }, hello(&record, quic)),
+        HelloNeed::NotHello | HelloNeed::Oversized { .. } => (
+            Gathered::Settled { start: None },
+            unnamed(Disclosed::Silent),
+        ),
         HelloNeed::More { .. } => match closed(&crypto, seen) {
             true => (
                 Gathered::Holed {
-                    heard: by_offset(&crypto).len(),
-                    held: stored(&crypto),
+                    start: None,
+                    heard: crypto.glued().len(),
+                    held: crypto.held(),
                 },
                 unnamed(Disclosed::Silent),
             ),
@@ -697,7 +899,7 @@ mod tests {
         let (a, rest) = hello.split_at(7);
         let (b, c) = rest.split_at(20);
         let heard = fed(vec![
-            Head::Opened { seq: 999 },
+            Head::opened(999),
             Head::Stream {
                 seq: 1000,
                 bytes: a.to_vec(),
@@ -726,7 +928,7 @@ mod tests {
     fn half_a_hello_is_awaited() {
         let hello = tls::build_client_hello("example.org");
         let heard = fed(vec![
-            Head::Opened { seq: 0 },
+            Head::opened(0),
             Head::Stream {
                 seq: 1,
                 bytes: hello[..10].to_vec(),
@@ -739,7 +941,7 @@ mod tests {
     #[test]
     fn an_obfuscated_stream_is_silent() {
         let heard = fed(vec![
-            Head::Opened { seq: 0 },
+            Head::opened(0),
             Head::Stream {
                 seq: 1,
                 bytes: vec![0xef, 0x3a, 0x91, 0x02, 0x7c, 0x00],
@@ -753,7 +955,7 @@ mod tests {
     fn data_after_the_hello_changes_nothing() {
         let hello = tls::build_client_hello("example.org");
         let after = fed(vec![
-            Head::Opened { seq: 0 },
+            Head::opened(0),
             Head::Stream {
                 seq: 1,
                 bytes: hello.clone(),
@@ -766,7 +968,7 @@ mod tests {
         assert_eq!(
             after,
             fed(vec![
-                Head::Opened { seq: 0 },
+                Head::opened(0),
                 Head::Stream {
                     seq: 1,
                     bytes: hello
@@ -813,10 +1015,158 @@ mod tests {
     }
 
     fn opened(bytes: Vec<u8>) -> Heard {
-        fed(vec![
-            Head::Opened { seq: 0 },
-            Head::Stream { seq: 1, bytes },
-        ])
+        fed(vec![Head::opened(0), Head::Stream { seq: 1, bytes }])
+    }
+
+    /// Машина после голов.
+    fn machine(heads: Vec<Head>) -> Sniff {
+        let at = Instant::now();
+        heads.into_iter().fold(Sniff::new(), |sniff, input| {
+            sniff.step(DetectorEvent::Packet { input, at }).0
+        })
+    }
+
+    fn name_of(heard: &Heard) -> Option<String> {
+        match &heard.host {
+            Disclosed::Spoken(host) => Some(host.name.to_string()),
+            Disclosed::Silent | Disclosed::Awaited => None,
+        }
+    }
+
+    /// Данные в самом `SYN` (TCP Fast Open) — первые байты потока: разговор назван ими (ревью
+    /// #389: прежде они выбрасывались, и имя не называлось никогда).
+    #[test]
+    fn data_in_the_syn_is_the_start_of_the_stream() {
+        let heard = fed(vec![Head::Opened {
+            seq: 0,
+            bytes: tls::build_client_hello("fast.example"),
+        }]);
+        assert_eq!(name_of(&heard).as_deref(), Some("fast.example"));
+    }
+
+    /// `SYN` с другим началом под тем же ключом — другой разговор: его имя своё, знание прежнего
+    /// не наследуется и не перебивает (ревью #389: новое соединение не было слышно вовсе).
+    #[test]
+    fn another_syn_is_another_conversation() {
+        let heard = fed(vec![
+            Head::opened(0),
+            Head::Stream {
+                seq: 1,
+                bytes: tls::build_client_hello("first.example"),
+            },
+            Head::opened(5000),
+            Head::Stream {
+                seq: 5001,
+                bytes: tls::build_client_hello("second.example"),
+            },
+        ]);
+        assert_eq!(name_of(&heard).as_deref(), Some("second.example"));
+        let repeated = fed(vec![
+            Head::opened(0),
+            Head::Stream {
+                seq: 1,
+                bytes: tls::build_client_hello("first.example"),
+            },
+            Head::opened(0),
+        ]);
+        assert_eq!(
+            name_of(&repeated).as_deref(),
+            Some("first.example"),
+            "повтор того же SYN — тот же разговор"
+        );
+    }
+
+    /// Домен `CONNECT` узнан до дыры — и остаётся сказанным, когда копилка закрывается дырой в
+    /// приветствии: вид провода и адресат тоже (ревью #389: прежде домен выводился заново из
+    /// склеенного и терялся за дырой, а знание обнулялось по обеим осям).
+    #[test]
+    fn a_connect_learnt_before_a_hole_survives_it() {
+        let request = socks_stream(false, socks5::CONNECT, &domain("asked.example"), &[]);
+        let after_hole: Vec<Head> = (0..240)
+            .map(|n| Head::Stream {
+                seq: 1 + request.len() as u32 + 100 + n * 500,
+                bytes: vec![0x16; 500],
+            })
+            .collect();
+        let sniff = machine(
+            [
+                Head::opened(0),
+                Head::Stream {
+                    seq: 1,
+                    bytes: request.clone(),
+                },
+            ]
+            .into_iter()
+            .chain(after_hole)
+            .collect(),
+        );
+        assert!(
+            matches!(sniff.hearing(), Hearing::Holed { .. }),
+            "{:?}",
+            sniff.hearing()
+        );
+        assert_eq!(sniff.heard().wire, Disclosed::Spoken(Wire::Socks));
+        assert_eq!(name_of(sniff.heard()).as_deref(), Some("asked.example"));
+        assert_eq!(
+            sniff.heard().target,
+            Disclosed::Spoken(Target::Name {
+                name: "asked.example".into(),
+                port: 443
+            })
+        );
+    }
+
+    /// Вердикт HTTP не зависит от нарезки: заголовки, кончающиеся у предела, — одним куском и по
+    /// байту одно и то же; за пределом — одно и то же «не HTTP» (ревью #389: одним куском 8,3 КБ —
+    /// имя, кусками — молчание).
+    #[test]
+    fn an_http_verdict_does_not_depend_on_the_chopping() {
+        let request = |filler: usize| -> Vec<u8> {
+            [
+                &b"GET http://far.example/ HTTP/1.1\r\nX: "[..],
+                &vec![b'x'; filler][..],
+                &b"\r\n\r\n"[..],
+            ]
+            .concat()
+        };
+        let by_byte = |bytes: &[u8]| {
+            fed(std::iter::once(Head::opened(0))
+                .chain(bytes.iter().enumerate().map(|(n, b)| Head::Stream {
+                    seq: 1 + n as u32,
+                    bytes: vec![*b],
+                }))
+                .collect())
+        };
+        [8000usize, 8300].iter().for_each(|filler| {
+            let whole = opened(request(*filler));
+            let chopped = by_byte(&request(*filler));
+            assert_eq!(name_of(&whole), name_of(&chopped), "заполнение {filler}");
+        });
+        assert_eq!(
+            name_of(&opened(request(8000))).as_deref(),
+            Some("far.example")
+        );
+    }
+
+    /// Пустой домен SOCKS — не адресат, и имя даёт приветствие; IP-литерал в поле домена — адрес,
+    /// а не имя, и тоже не перебивает SNI (ревью #389).
+    #[test]
+    fn an_empty_or_numeric_socks_domain_is_not_a_name() {
+        let hello = tls::build_client_hello("sni.example");
+        let empty = opened(socks_stream(false, socks5::CONNECT, &domain(""), &hello));
+        assert_eq!(name_of(&empty).as_deref(), Some("sni.example"));
+        assert_eq!(empty.target, Disclosed::Silent);
+        let numeric = opened(socks_stream(
+            false,
+            socks5::CONNECT,
+            &domain("149.154.167.51"),
+            &hello,
+        ));
+        assert_eq!(name_of(&numeric).as_deref(), Some("sni.example"));
+        assert_eq!(
+            numeric.target,
+            Disclosed::Spoken(Target::Address(([149, 154, 167, 51], 443).into()))
+        );
     }
 
     /// `CONNECT` к домену: имя — адресат, ECH — из приветствия следом (Chrome кладёт GREASE).
@@ -981,7 +1331,7 @@ mod tests {
     #[test]
     fn an_offered_ech_rides_with_the_name() {
         let heard = fed(vec![
-            Head::Opened { seq: 0 },
+            Head::opened(0),
             Head::Stream {
                 seq: 1,
                 bytes: with_ech(&tls::build_client_hello("cloudflare-ech.com")),
@@ -1000,7 +1350,7 @@ mod tests {
     #[test]
     fn the_sniff_overrules_the_address_map() {
         let spoken = fed(vec![
-            Head::Opened { seq: 0 },
+            Head::opened(0),
             Head::Stream {
                 seq: 1,
                 bytes: tls::build_client_hello("a.example"),

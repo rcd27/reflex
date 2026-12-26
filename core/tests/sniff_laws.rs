@@ -80,10 +80,9 @@ fn below<T: PartialEq>(a: &Disclosed<T>, b: &Disclosed<T>) -> bool {
 /// не бывает (сервер не подтвердит их до рукопожатия). Переставляется всё, что провод переставить
 /// вправе.
 fn shuffles(heads: &[Head]) -> Vec<Vec<Head>> {
-    let (opening, rest): (Vec<Head>, Vec<Head>) = heads
-        .iter()
-        .cloned()
-        .partition(|head| matches!(head, Head::Opened { .. }));
+    // `SYN` переставляется вместе со всеми: сегмент, обогнавший его на проводе, ждёт начала, а не
+    // теряется (ревью #389: прежний закон всегда ставил `SYN` первым и этого не видел).
+    let (opening, rest): (Vec<Head>, Vec<Head>) = (Vec::new(), heads.to_vec());
     let reversed: Vec<Head> = rest.iter().rev().cloned().collect();
     let mixed = (1u64..=16).map(|seed| {
         let keyed: std::collections::BTreeMap<(u64, usize), Head> = rest
@@ -168,7 +167,7 @@ fn initials_apart() -> Vec<Head> {
 /// Приветствие, разрезанное на куски по 16 байт, — разговор, где голова не одна.
 fn split_hello() -> Vec<Head> {
     let hello = tls::build_client_hello("example.org");
-    std::iter::once(Head::Opened { seq: 4999 })
+    std::iter::once(Head::opened(4999))
         .chain(hello.chunks(16).enumerate().map(|(n, chunk)| Head::Stream {
             seq: 5000 + (n * 16) as u32,
             bytes: chunk.to_vec(),
@@ -186,7 +185,7 @@ fn socks_split() -> Vec<Head> {
         .chain([1, 187])
         .chain(hello)
         .collect();
-    std::iter::once(Head::Opened { seq: 699 })
+    std::iter::once(Head::opened(699))
         .chain(stream.chunks(7).enumerate().map(|(n, chunk)| Head::Stream {
             seq: 700 + (n * 7) as u32,
             bytes: chunk.to_vec(),
@@ -203,7 +202,7 @@ fn http_split() -> Vec<Head> {
             .copied()
             .chain(tls::build_client_hello("scontent.xx.fbcdn.net"))
             .collect();
-    std::iter::once(Head::Opened { seq: 899 })
+    std::iter::once(Head::opened(899))
         .chain(stream.chunks(5).enumerate().map(|(n, chunk)| Head::Stream {
             seq: 900 + (n * 5) as u32,
             bytes: chunk.to_vec(),
@@ -213,7 +212,7 @@ fn http_split() -> Vec<Head> {
 
 /// Поток после `SYN` с номером `syn`, нарезанный на сегменты по `width` байт.
 fn segmented(syn: u32, stream: &[u8], width: usize) -> Vec<Head> {
-    std::iter::once(Head::Opened { seq: syn })
+    std::iter::once(Head::opened(syn))
         .chain(
             stream
                 .chunks(width)
@@ -347,13 +346,39 @@ fn knowledge_never_decreases_along_the_wire() {
     });
 }
 
-/// ЗАКОН 2: повтор не событие — каждый пакет дважды даёт то же знание.
+/// ЗАКОН 2: повтор не событие — каждый пакет дважды даёт то же знание и ту же слышимость: повтор
+/// не скопляется (ревью #389: 80 ретрансмитов закрывали копилку как дыру).
 #[test]
 fn every_packet_twice_is_the_same_wire() {
     wires().into_iter().for_each(|(name, heads)| {
         let twice: Vec<Head> = heads.iter().flat_map(|h| [h.clone(), h.clone()]).collect();
         assert_eq!(last(&twice), last(&heads), "{name}: повтор изменил знание");
+        let hearing = |heads: &[Head]| machines(heads).last().map(Sniff::hearing);
+        assert_eq!(
+            hearing(&twice),
+            hearing(&heads),
+            "{name}: повтор изменил слышимость"
+        );
     });
+    let hello = tls::build_client_hello("example.org");
+    let first = &hello[..40];
+    let retransmitted: Vec<Head> = std::iter::once(Head::opened(99))
+        .chain(std::iter::repeat_n(
+            Head::Stream {
+                seq: 100,
+                bytes: first.to_vec(),
+            },
+            80,
+        ))
+        .collect();
+    assert_eq!(
+        machines(&retransmitted).last().map(Sniff::hearing),
+        Some(Hearing::Midway {
+            heard: first.len(),
+            held: first.len()
+        }),
+        "восемьдесят повторов — те же 40 байт"
+    );
 }
 
 /// ЗАКОН 3: порядок прихода не влияет.
@@ -403,7 +428,7 @@ fn the_splice_does_not_depend_on_arrival() {
             .map(|head| match head {
                 Head::Stream { seq, bytes } => (seq as u64, bytes),
                 Head::Datagram(bytes) => (0, bytes),
-                Head::Opened { seq } => (seq as u64, Vec::new()),
+                Head::Opened { seq, .. } => (seq as u64, Vec::new()),
             })
             .collect();
         assert_eq!(by_offset(&reordered), stream);
@@ -505,6 +530,67 @@ fn every_head_fits_its_grammar() {
     });
 }
 
+/// Худший поток TLS: приветствие на полный `HELLO_MAX`, разложенное по записям в один байт, —
+/// ровно предел `HELLO_STREAM_MAX`.
+fn worst_hello() -> Vec<u8> {
+    let base = tls::build_client_hello("worst.example");
+    framed(&message(&padded(&base, tls::HELLO_MAX - base.len())), 1)
+}
+
+/// Голова грамматики, прогнанная по байту через машину: досказана в пределах объявленного.
+fn told_within(stream: &[u8], wire: Wire) -> (Heard, usize) {
+    let heads: Vec<Head> = std::iter::once(Head::opened(99))
+        .chain(stream.iter().enumerate().map(|(n, byte)| Head::Stream {
+            seq: 100 + n as u32,
+            bytes: vec![*byte],
+        }))
+        .collect();
+    let sniff = folded(heads);
+    assert_eq!(sniff.hearing(), Hearing::Settled, "{wire:?}: не досказан");
+    (sniff.heard().clone(), stream.len())
+}
+
+/// ЗАКОН 4′ (ревью #389: закон головы был вакуумен — корпус до 18 КБ, худший поток через машину
+/// не гонялся, и мутант `head = 40_000` проходил). Худший поток каждой потоковой грамматики —
+/// SOCKS5 с предельными полями, HTTP `CONNECT` с заголовками у предела, TLS в записях по байту —
+/// досказывается машиной и умещается в объявленную голову. Голова меньше худшего потока закрыла бы
+/// копилку дырой — и закон краснеет.
+#[test]
+fn the_worst_stream_of_each_grammar_fits_its_head() {
+    let hello = worst_hello();
+    let (tls_heard, tls_len) = told_within(&hello, Wire::Tls);
+    assert!(tls_len <= head(Wire::Tls), "{tls_len}");
+    assert!(matches!(&tls_heard.host, Disclosed::Spoken(h) if &*h.name == "worst.example"));
+    let long = |byte: u8| std::iter::repeat_n(byte, 255).collect::<Vec<u8>>();
+    let socks: Vec<u8> = [5u8, 255]
+        .into_iter()
+        .chain((0..=254u8).map(|m| if m == 254 { 2 } else { m.max(3) }))
+        .chain([1u8, 255])
+        .chain(long(b'u'))
+        .chain([255])
+        .chain(long(b'p'))
+        .chain([5, 1, 0, 3, 255])
+        .chain(long(b'd'))
+        .chain([1, 187])
+        .chain(hello.iter().copied())
+        .collect();
+    let (socks_heard, socks_len) = told_within(&socks, Wire::Socks);
+    assert!(socks_len <= head(Wire::Socks), "{socks_len}");
+    assert_eq!(socks_heard.wire, Disclosed::Spoken(Wire::Socks));
+    let line = b"CONNECT worst.example:443 HTTP/1.1\r\n".to_vec();
+    let filler = reflex_core::http_proxy::HEAD_MAX - line.len() - 4 - 2;
+    let http: Vec<u8> = line
+        .into_iter()
+        .chain(b"X: ".iter().copied())
+        .chain(std::iter::repeat_n(b'x', filler - 3))
+        .chain(b"\r\n\r\n".iter().copied())
+        .chain(hello.iter().copied())
+        .collect();
+    let (http_heard, http_len) = told_within(&http, Wire::Http);
+    assert!(http_len <= head(Wire::Http), "{http_len}");
+    assert_eq!(http_heard.wire, Disclosed::Spoken(Wire::Http));
+}
+
 /// ЗАКОН 5: середина — не молчание. Пока голова не кончилась, имя не сказано (`Awaited`), а не
 /// «молчит» (`Silent`): иначе слепота наблюдателя читалась бы как молчание разговора. При любом
 /// порядке прихода.
@@ -570,7 +656,7 @@ fn hearing_never_decreases() {
 /// узнано», и имя у неё не сказано, пока копилка открыта.
 #[test]
 fn an_opening_without_bytes_and_a_strange_datagram_are_named_as_such() {
-    let opened = machines(&[Head::Opened { seq: 7 }, Head::Opened { seq: 7 }]);
+    let opened = machines(&[Head::opened(7), Head::opened(7)]);
     assert_eq!(opened.last().map(Sniff::hearing), Some(Hearing::Opened));
     let dns = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
     let strange = machines(&[Head::Datagram(dns)]);
@@ -584,13 +670,15 @@ fn an_opening_without_bytes_and_a_strange_datagram_are_named_as_such() {
 }
 
 /// Дыра в голове, которую не закроет ничто, — отдельный исход: копилка закрыта, услышанное подряд
-/// меньше скопленного. Здесь недостаёт первого сегмента приветствия, а остальное пришло с запасом.
+/// меньше скопленного. Здесь недостаёт первого сегмента, а остальное пришло с запасом. Без первого
+/// байта вид провода не виден, и копилка ждёт самую длинную голову (`HEAD`), а не голову TLS:
+/// пропавший сегмент мог быть запросом `CONNECT`, за которым голова длиннее.
 #[test]
 fn a_hole_that_never_fills_is_holed_not_silent_knowledge() {
     let hello = padded(&tls::build_client_hello("example.org"), 3000);
     let stream = framed(&message(&hello), 1);
-    let heads: Vec<Head> = std::iter::once(Head::Opened { seq: 99 })
-        .chain((1..=200).map(|n| {
+    let heads: Vec<Head> = std::iter::once(Head::opened(99))
+        .chain((1..=230).map(|n| {
             Head::Stream {
                 seq: 100 + (n * 500) as u32,
                 bytes: stream
@@ -606,8 +694,50 @@ fn a_hole_that_never_fills_is_holed_not_silent_knowledge() {
     match machines(&heads).last().map(Sniff::hearing) {
         Some(Hearing::Holed { heard, held }) => {
             assert_eq!(heard, 0);
-            assert!(held > head(Wire::Tls), "{held}");
+            assert!(held > HEAD, "{held}");
         }
         other => panic!("ждали дыру: {other:?}"),
     }
+}
+
+/// Поток через машину свёрткой — без клона на каждом шаге: закон сложности не должен мерить
+/// квадрат самого теста.
+fn folded(heads: Vec<Head>) -> Sniff {
+    let at = Instant::now();
+    heads.into_iter().fold(Sniff::new(), |sniff, input| {
+        sniff.step(DetectorEvent::Packet { input, at }).0
+    })
+}
+
+/// ЗАКОН СЛОЖНОСТИ (ревью #389, HIGH: DoS из LAN). Худший поток TLS — приветствие на полный
+/// `HELLO_MAX`, разложенное по записям в один байт и присланное сегментами по байту: почти
+/// `HELLO_STREAM_MAX` шагов. Каждый шаг обязан стоить своего сегмента, а не всего скопленного —
+/// иначе клиент LAN занимает невод на часы. Порог с запасом в десятки раз над линейным временем и
+/// на порядки под квадратичным.
+#[test]
+fn the_worst_stream_costs_its_length_not_its_square() {
+    let hello = padded(
+        &tls::build_client_hello("example.org"),
+        tls::HELLO_MAX - tls::build_client_hello("example.org").len(),
+    );
+    let stream = framed(&message(&hello), 1);
+    let heads: Vec<Head> = std::iter::once(Head::opened(99))
+        .chain(stream.iter().enumerate().map(|(n, byte)| Head::Stream {
+            seq: 100 + n as u32,
+            bytes: vec![*byte],
+        }))
+        .collect();
+    let steps = heads.len();
+    let started = std::time::Instant::now();
+    let sniff = folded(heads);
+    let spent = started.elapsed();
+    assert!(
+        spent < std::time::Duration::from_secs(2),
+        "{steps} шагов за {spent:?}: шаг стоит скопленного, а не сегмента"
+    );
+    assert!(
+        matches!(sniff.hearing(), Hearing::Settled | Hearing::Holed { .. }),
+        "{:?}",
+        sniff.hearing()
+    );
 }
