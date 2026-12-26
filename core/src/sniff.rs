@@ -290,6 +290,13 @@ impl Sniff {
         &self.heard
     }
 
+    /// Начнёт ли эта голова другой разговор, — тем же правилом, каким сниф сам обнуляет знание.
+    /// Потребителю, который держит рядом со сниффом своё (счёт копий, путь), второе правило
+    /// «новый ли разговор» разошлось бы с этим молча.
+    pub fn renews(&self, head: &Head) -> bool {
+        renews(&self.gathered, head)
+    }
+
     /// Сколько разговора дослушано — «не дослушали» отдельно от «молчит».
     pub fn hearing(&self) -> Hearing {
         match &self.gathered {
@@ -361,12 +368,18 @@ fn started(gathered: &Gathered) -> Option<u32> {
     }
 }
 
+/// Начинает ли голова другой разговор под тем же ключом: `SYN` с другим началом (новый ISN). Повтор
+/// `SYN` с тем же началом — тот же разговор.
+fn renews(gathered: &Gathered, head: &Head) -> bool {
+    match head {
+        Head::Opened { seq, .. } => started(gathered).is_some_and(|s| s != seq.wrapping_add(1)),
+        Head::Stream { .. } | Head::Datagram(_) => false,
+    }
+}
+
 /// Голова в копилку и что из копилки уже читается; третье — начался ли другой разговор.
 fn gather(gathered: Gathered, head: Head) -> (Gathered, Heard, bool) {
-    let other = match &head {
-        Head::Opened { seq, .. } => started(&gathered).is_some_and(|s| s != seq.wrapping_add(1)),
-        Head::Stream { .. } | Head::Datagram(_) => false,
-    };
+    let other = renews(&gathered, &head);
     let (gathered, heard) = match (gathered, head) {
         // `SYN` с другим началом — другой разговор под тем же ключом (новый ISN): копилка заново.
         (_, Head::Opened { seq, bytes }) if other => opened(seq, bytes, Vec::new()),
