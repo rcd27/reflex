@@ -424,7 +424,8 @@ mod tests {
     };
     use crate::nftables::netkat::{domain, equivalent};
 
-    /// Бюджет и cgroup — как у правил невода на станции 26.12 (`budget=214272`, privoxy 9286).
+    /// Бюджет копий головы и cgroup отделяемого процесса — значения живой установки, не круглые:
+    /// край диапазона судится на настоящем числе.
     const BUDGET: u64 = 214_272;
     const CGROUP: u64 = 9286;
     const LEVEL: u32 = 5;
@@ -444,8 +445,8 @@ mod tests {
     fn chain(hook: Hook) -> Chain {
         Chain {
             family: Family::Inet,
-            table: "nevod-look".into(),
-            name: "look".into(),
+            table: "observe".into(),
+            name: "heads".into(),
             hook,
             priority: -150,
         }
@@ -455,7 +456,7 @@ mod tests {
         counter_field(Counter::Bytes, CtDir::Original)
     }
 
-    /// Домен: у каждого поля — значения, на которых правила невода различают пакеты, и по одному
+    /// Домен: у каждого поля — значения, на которых правила ниже различают пакеты, и по одному
     /// за краем (счётчик на бюджете и сразу за ним, чужая cgroup, чужой порт).
     fn values() -> BTreeMap<Field, Vec<u64>> {
         BTreeMap::from([
@@ -481,8 +482,8 @@ mod tests {
         family as u64
     }
 
-    /// Правило головы невода (`look::heads`): до бюджета, исходное направление, без метки HEARD —
-    /// копией в журнал.
+    /// Правило головы разговора: до бюджета, исходное направление, без метки «дослушан» — копией в
+    /// журнал.
     fn heads(family: Nfproto) -> Vec<Condition> {
         vec![
             Condition::Nfproto(family),
@@ -507,7 +508,7 @@ mod tests {
     }
 
     fn built(rule: Result<Rule, super::super::model::Unbuilt>) -> Rule {
-        rule.unwrap_or_else(|why| unreachable!("правило невода строится: {why:?}"))
+        rule.unwrap_or_else(|why| unreachable!("правило строится: {why:?}"))
     }
 
     fn log() -> Option<Log> {
@@ -517,7 +518,7 @@ mod tests {
         })
     }
 
-    /// ЗАКОН ПЕРЕВОДА: правила невода — голова обоих семейств, выход с меткой и `return` —
+    /// ЗАКОН ПЕРЕВОДА: правила наблюдения — голова обоих семейств, выход с меткой и `return` —
     /// исполненные ядром, совпадают со своим замыслом на каждом пакете домена.
     #[test]
     fn the_kernel_runs_what_the_rules_mean() {
