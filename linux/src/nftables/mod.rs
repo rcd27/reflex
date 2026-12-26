@@ -24,3 +24,5 @@ pub use support::{cgroup_ids, kernel, supports, Kernel, Need, Unsupported};
 
 #[cfg(test)]
 mod laws;
+#[cfg(test)]
+mod netkat;
