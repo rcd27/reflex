@@ -140,6 +140,12 @@ impl Labeller {
         labeller.swept().map(|()| labeller)
     }
 
+    /// Снять бит со всех записей, не оставляя двери: уборка по слепку прошлой жизни, чей бит
+    /// известен, а метить им больше некому.
+    pub fn sweep(label: Label) -> Result<(), Unswept> {
+        Labeller::open(label).map(drop)
+    }
+
     /// Поставить бит записи.
     pub fn label(&self, record: &Addressed) -> Result<Relabelled, DumpError> {
         self.dump.label(record, self.label)
