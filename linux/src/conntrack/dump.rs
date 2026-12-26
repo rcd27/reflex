@@ -1,9 +1,13 @@
 //! Сокет к ctnetlink. Всё IO — здесь, и только здесь. Мутация буфера неизбежна на границе
 //! системного вызова и заперта в ней: разбор того, что легло, живёт в `wire` и мутации не знает.
 
+use std::cell::Cell;
+use std::num::NonZeroUsize;
+use std::ops::ControlFlow;
+
 use super::label::{bearing, Label};
 use super::wire::{chunk_of, views_chunk_of, Chunk, CtEnds, CtView, Entry, Tuple};
-use crate::netlink::{errno, nested, tlv};
+use crate::netlink::{answering, errno, nested, tlv};
 use libc::{c_int, c_void, close, recv, send, socket, AF_NETLINK, SOCK_RAW};
 
 const NETLINK_NETFILTER: c_int = 12;
@@ -13,6 +17,7 @@ const IPCTNL_MSG_CT_GET: u16 = 1;
 const IPCTNL_MSG_CT_DELETE: u16 = 2;
 const CTA_LABELS: u16 = 22;
 const CTA_LABELS_MASK: u16 = 23;
+const CTA_ZONE: u16 = 18;
 const NLM_F_REQUEST: u16 = 0x001;
 const NLM_F_ACK: u16 = 0x004;
 const CTA_TUPLE_ORIG: u16 = 1;
@@ -44,8 +49,27 @@ pub enum DumpError {
     Kernel(i32),
 }
 
+/// Сокет ctnetlink: просьба и её ответ — пара на одном сокете, и ответ узнаётся по номеру просьбы.
+/// Номер — `Cell`, и потому дверь не `Sync` по построению: две нити, чередующие `send`/`recv` на
+/// одном сокете, читали бы ответы друг друга (nevod#395).
+///
+/// ```compile_fail
+/// fn shared<T: Sync>() {}
+/// shared::<reflex_linux::conntrack::Dump>();
+/// ```
+///
+/// ```compile_fail
+/// fn shared<T: Sync>() {}
+/// shared::<reflex_linux::conntrack::Labeller>();
+/// ```
+///
+/// ```
+/// fn moved<T: Send>() {}
+/// moved::<reflex_linux::conntrack::Labeller>();
+/// ```
 pub struct Dump {
     fd: c_int,
+    seq: Cell<u32>,
 }
 
 /// Метки записей — ресурс области (nevod#394): бит уходит вместе с тем, кто его ставил. Учёта
@@ -58,24 +82,49 @@ pub struct Labeller {
     label: Label,
 }
 
-/// Уборка меток не удалась: снимок не снялся, или часть записей бит не отдала — сколько и первый
-/// отказ ядра.
+/// Уборка меток не удалась: снимок не снялся, или часть записей бит не отдала.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unswept {
     Dump(DumpError),
-    Kept { count: usize, first: DumpError },
+    Kept(Kept),
+}
+
+/// Записи, не отдавшие бит: сколько и первый отказ ядра. Строится только из непустого списка
+/// отказов — «не отдали ноль записей» и счёт, разошедшийся с отказами, непостроимы (nevod#395).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kept {
+    count: NonZeroUsize,
+    first: DumpError,
+}
+
+impl Kept {
+    fn of(refused: &[DumpError]) -> Option<Kept> {
+        NonZeroUsize::new(refused.len())
+            .zip(refused.first())
+            .map(|(count, first)| Kept {
+                count,
+                first: *first,
+            })
+    }
+
+    pub fn count(&self) -> NonZeroUsize {
+        self.count
+    }
+
+    pub fn first(&self) -> DumpError {
+        self.first
+    }
 }
 
 impl std::fmt::Display for Unswept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Unswept::Dump(e) => write!(f, "снимок conntrack не снялся: {e:?}"),
-            Unswept::Kept { count, first } => {
-                write!(
-                    f,
-                    "метку не отдали записей: {count}; первый отказ: {first:?}"
-                )
-            }
+            Unswept::Kept(kept) => write!(
+                f,
+                "метку не отдали записей: {}; первый отказ: {:?}",
+                kept.count, kept.first
+            ),
         }
     }
 }
@@ -92,25 +141,20 @@ impl Labeller {
     }
 
     /// Поставить бит записи.
-    pub fn label(&self, tuple: &Tuple) -> Result<Relabelled, DumpError> {
-        self.dump.label(&Addressed::V4(*tuple), self.label)
+    pub fn label(&self, record: &Addressed) -> Result<Relabelled, DumpError> {
+        self.dump.label(record, self.label)
     }
 
     /// Снять бит со всех записей, что его несут. Запись, кончившаяся между снимком и снятием
-    /// (`Gone`), — не отказ: бита на ней больше нет.
+    /// (`Gone`), — не отказ: бита на ней больше нет. Ищется она в своей зоне — иначе `Gone` пришёл
+    /// бы и от живой записи чужой зоны, и бит пережил бы невод молча.
     fn swept(&self) -> Result<(), Unswept> {
         let views = self.dump.views().map_err(Unswept::Dump)?;
         let refused: Vec<DumpError> = bearing(&views, self.label)
             .iter()
             .filter_map(|record| self.dump.unlabel(record, self.label).err())
             .collect();
-        match refused.first() {
-            None => Ok(()),
-            Some(first) => Err(Unswept::Kept {
-                count: refused.len(),
-                first: *first,
-            }),
-        }
+        Kept::of(&refused).map_or(Ok(()), |kept| Err(Unswept::Kept(kept)))
     }
 }
 
@@ -138,10 +182,18 @@ fn request(seq: u32, family: u8) -> [u8; REQUEST_LEN as usize] {
     ]
 }
 
-/// Запись, которую можно найти: исходные концы любого семейства. «Концы неизвестны» сюда не
-/// входят — о такой записи просьбу не построить.
+/// Запись, которую можно найти: исходные концы любого семейства и зона, в которой ядро их ищет.
+/// «Концы неизвестны» сюда не входят — о такой записи просьбу не построить.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Addressed {
+pub struct Addressed {
+    pub orig: Orig,
+    /// Зона исходного направления, как в [`CtView::zone`]; ноль — по умолчанию.
+    pub zone: u16,
+}
+
+/// Исходные концы записи — известные.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orig {
     V4(Tuple),
     V6 {
         src: [u8; 16],
@@ -153,16 +205,17 @@ pub enum Addressed {
 }
 
 impl Addressed {
-    /// Концы вида записи — если известны.
-    pub fn of(ends: &CtEnds) -> Option<Addressed> {
-        match *ends {
+    /// Запись вида — если концы известны. Только из вида целиком: концы без зоны назвали бы запись
+    /// лишь в нулевой.
+    pub fn of(view: &CtView) -> Option<Addressed> {
+        let orig = match view.ends {
             CtEnds::V4 {
                 src,
                 dst,
                 src_port,
                 dst_port,
                 proto,
-            } => Some(Addressed::V4(Tuple {
+            } => Some(Orig::V4(Tuple {
                 src,
                 dst,
                 src_port,
@@ -175,7 +228,7 @@ impl Addressed {
                 src_port,
                 dst_port,
                 proto,
-            } => Some(Addressed::V6 {
+            } => Some(Orig::V6 {
                 src,
                 dst,
                 src_port,
@@ -183,16 +236,22 @@ impl Addressed {
                 proto,
             }),
             CtEnds::Unknown => None,
-        }
+        };
+        orig.map(|orig| Addressed {
+            orig,
+            zone: view.zone,
+        })
     }
 }
 
-/// Исходная четвёрка записи (`CTA_TUPLE_ORIG`) и семейство `nfgenmsg` — по ней ядро ищет запись,
-/// так что просьба о ней не может задеть соседний разговор того же адреса. Оба семейства: бит,
-/// который ставит ядро правилом `inet`, ложится и на записи IPv6 (nevod#395).
+/// Исходная четвёрка записи (`CTA_TUPLE_ORIG`), её зона и семейство `nfgenmsg` — по ним ядро ищет
+/// запись, так что просьба о ней не может задеть соседний разговор того же адреса. Оба семейства:
+/// бит, который ставит ядро правилом `inet`, ложится и на записи IPv6 (nevod#395). Зона уходит,
+/// только если она не нулевая: ядро без `CONFIG_NF_CONNTRACK_ZONES` на `CTA_ZONE` отвечает
+/// `EOPNOTSUPP`, а без атрибута ищет как раз в нулевой.
 fn orig_of(record: &Addressed) -> (u8, Vec<u8>) {
-    let (family, addresses, src_port, dst_port, proto) = match *record {
-        Addressed::V4(tuple) => (
+    let (family, addresses, src_port, dst_port, proto) = match record.orig {
+        Orig::V4(tuple) => (
             AF_INET_FAMILY,
             [
                 tlv(CTA_IP_V4_SRC, &tuple.src.to_be_bytes()),
@@ -203,7 +262,7 @@ fn orig_of(record: &Addressed) -> (u8, Vec<u8>) {
             tuple.dst_port,
             tuple.proto,
         ),
-        Addressed::V6 {
+        Orig::V6 {
             src,
             dst,
             src_port,
@@ -222,6 +281,10 @@ fn orig_of(record: &Addressed) -> (u8, Vec<u8>) {
         .chain(tlv(CTA_PROTO_SRC_PORT, &src_port.to_be_bytes()))
         .chain(tlv(CTA_PROTO_DST_PORT, &dst_port.to_be_bytes()))
         .collect();
+    let zone = match record.zone {
+        0 => Vec::new(),
+        zone => tlv(CTA_ZONE, &zone.to_be_bytes()),
+    };
     (
         family,
         nested(
@@ -230,7 +293,10 @@ fn orig_of(record: &Addressed) -> (u8, Vec<u8>) {
                 .into_iter()
                 .chain(nested(CTA_TUPLE_PROTO, &ports))
                 .collect::<Vec<u8>>(),
-        ),
+        )
+        .into_iter()
+        .chain(zone)
+        .collect(),
     )
 }
 
@@ -251,7 +317,10 @@ fn asking(seq: u32, message: u16, family: u8, attrs: Vec<u8>) -> Vec<u8> {
 
 /// Просьба забыть запись IPv4 по её исходной четвёрке.
 fn forgetting(seq: u32, tuple: &Tuple) -> Vec<u8> {
-    let (family, orig) = orig_of(&Addressed::V4(*tuple));
+    let (family, orig) = orig_of(&Addressed {
+        orig: Orig::V4(*tuple),
+        zone: 0,
+    });
     asking(seq, IPCTNL_MSG_CT_DELETE, family, orig)
 }
 
@@ -310,27 +379,49 @@ fn relabelled(answer: Result<(), DumpError>) -> Result<Relabelled, DumpError> {
 }
 
 impl Dump {
-    /// Забыть одну запись. Ответ ядра — подтверждение (`NLMSG_ERROR` с нулём) или отказ с кодом;
-    /// `Kernel(-2)` значит «записи уже нет», и зовущему решать, беда ли это (обычно нет: запись
-    /// успела истечь сама).
+    /// Забыть одну запись IPv4 зоны по умолчанию. Ответ ядра — подтверждение (`NLMSG_ERROR` с
+    /// нулём) или отказ с кодом; `Kernel(-2)` значит «записи уже нет», и зовущему решать, беда ли
+    /// это (обычно нет: запись успела истечь сама).
     pub fn forget(&self, tuple: &Tuple) -> Result<(), DumpError> {
-        self.acked(&forgetting(2, tuple))
+        self.asked(|seq| forgetting(seq, tuple), chunk_of)
+            .map(|_nothing| ())
     }
 
     /// Поставить записи бит `label`; прочие биты записи не трогаются.
     pub fn label(&self, record: &Addressed, label: Label) -> Result<Relabelled, DumpError> {
-        relabelled(self.acked(&labelling(3, record, label)))
+        relabelled(
+            self.asked(|seq| labelling(seq, record, label), chunk_of)
+                .map(|_nothing| ()),
+        )
     }
 
     /// Снять с записи бит `label`; прочие биты записи не трогаются.
     pub fn unlabel(&self, record: &Addressed, label: Label) -> Result<Relabelled, DumpError> {
-        relabelled(self.acked(&unlabelling(4, record, label)))
+        relabelled(
+            self.asked(|seq| unlabelling(seq, record, label), chunk_of)
+                .map(|_nothing| ()),
+        )
     }
 
-    fn acked(&self, asked: &[u8]) -> Result<(), DumpError> {
+    /// Номер следующей просьбы. Ноль пропускается: им ядро помечает сообщения, о которых его не
+    /// просили.
+    fn next_seq(&self) -> u32 {
+        let seq = self.seq.get().wrapping_add(1).max(1);
+        self.seq.set(seq);
+        seq
+    }
+
+    /// Отправить просьбу под новым номером и дочитать ответ на неё — только на неё.
+    fn asked<T>(
+        &self,
+        request: impl FnOnce(u32) -> Vec<u8>,
+        chunk: fn(&[u8]) -> Chunk<T>,
+    ) -> Result<Vec<T>, DumpError> {
+        let seq = self.next_seq();
+        let asked = request(seq);
         match unsafe { send(self.fd, asked.as_ptr() as *const c_void, asked.len(), 0) } {
             below if below < 0 => Err(DumpError::Send(errno())),
-            _sent => self.drain(Vec::new(), chunk_of).map(|_nothing| ()),
+            _sent => self.drain(seq, chunk),
         }
     }
 
@@ -340,7 +431,10 @@ impl Dump {
     pub fn open() -> Result<Dump, DumpError> {
         match unsafe { socket(AF_NETLINK, SOCK_RAW, NETLINK_NETFILTER) } {
             below if below < 0 => Err(DumpError::Socket(errno())),
-            fd => Ok(Dump { fd }),
+            fd => Ok(Dump {
+                fd,
+                seq: Cell::new(0),
+            }),
         }
     }
 
@@ -356,24 +450,42 @@ impl Dump {
     }
 
     fn dumped<T>(&self, family: u8, chunk: fn(&[u8]) -> Chunk<T>) -> Result<Vec<T>, DumpError> {
-        let asked = request(1, family);
-        match unsafe { send(self.fd, asked.as_ptr() as *const c_void, asked.len(), 0) } {
-            below if below < 0 => Err(DumpError::Send(errno())),
-            _sent => self.drain(Vec::new(), chunk),
+        self.asked(|seq| request(seq, family).to_vec(), chunk)
+    }
+
+    /// Порции ответа на просьбу `seq` — до конца, который объявит ядро. Циклом, а не рекурсией:
+    /// таблица в сотни тысяч записей — тысячи порций, и каждая была бы кадром стека и пересборкой
+    /// всего собранного (nevod#395).
+    fn drain<T>(&self, seq: u32, chunk: fn(&[u8]) -> Chunk<T>) -> Result<Vec<T>, DumpError> {
+        let read = std::iter::repeat_with(|| self.portion(seq, chunk)).try_fold(
+            Vec::new(),
+            |mut so_far, portion| match portion {
+                Err(e) => ControlFlow::Break(Err(e)),
+                Ok(Chunk::Failed(code)) => ControlFlow::Break(Err(DumpError::Kernel(code))),
+                Ok(Chunk::Done(last)) => {
+                    so_far.extend(last);
+                    ControlFlow::Break(Ok(so_far))
+                }
+                Ok(Chunk::More(more)) => {
+                    so_far.extend(more);
+                    ControlFlow::Continue(so_far)
+                }
+            },
+        );
+        match read {
+            ControlFlow::Break(done) => done,
+            ControlFlow::Continue(endless) => Ok(endless),
         }
     }
 
-    fn drain<T>(&self, so_far: Vec<T>, chunk: fn(&[u8]) -> Chunk<T>) -> Result<Vec<T>, DumpError> {
+    /// Одно чтение сокета — разобранное, без чужих ответов. Пустое чтение — конец: сокет закрыт.
+    fn portion<T>(&self, seq: u32, chunk: fn(&[u8]) -> Chunk<T>) -> Result<Chunk<T>, DumpError> {
         // Мутация живёт ровно здесь: ядру нужен буфер, в который оно пишет.
         let mut buffer = vec![0u8; BUFFER];
         match unsafe { recv(self.fd, buffer.as_mut_ptr() as *mut c_void, BUFFER, 0) } {
             below if below < 0 => Err(DumpError::Recv(errno())),
-            0 => Ok(so_far),
-            got => match chunk(&buffer[..got as usize]) {
-                Chunk::Failed(code) => Err(DumpError::Kernel(code)),
-                Chunk::Done(last) => Ok(so_far.into_iter().chain(last).collect()),
-                Chunk::More(more) => self.drain(so_far.into_iter().chain(more).collect(), chunk),
-            },
+            0 => Ok(Chunk::Done(Vec::new())),
+            got => Ok(chunk(&answering(&buffer[..got as usize], seq))),
         }
     }
 }
@@ -426,6 +538,13 @@ mod tests {
         }
     }
 
+    fn b4_record() -> Addressed {
+        Addressed {
+            orig: Orig::V4(b4_tuple()),
+            zone: 0,
+        }
+    }
+
     fn hex(text: &str) -> Vec<u8> {
         (0..text.len())
             .step_by(2)
@@ -459,7 +578,7 @@ mod tests {
         ));
         let asked = forgetting(1, &b4_tuple());
         assert_eq!(asked[crate::netlink::HDR..], b4[..]);
-        let relabel = relabelling(1, &Addressed::V4(b4_tuple()), &[0; 16], &[0; 16]);
+        let relabel = relabelling(1, &b4_record(), &[0; 16], &[0; 16]);
         assert_eq!(
             relabel[crate::netlink::HDR..crate::netlink::HDR + b4.len()],
             b4[..],
@@ -478,12 +597,87 @@ mod tests {
             dst_port: 443,
             proto: 6,
         };
-        let record = Addressed::of(&ends).unwrap_or_else(|| unreachable!("концы известны"));
+        let view = CtView {
+            ends,
+            ..CtView::default()
+        };
+        let record = Addressed::of(&view).unwrap_or_else(|| unreachable!("концы известны"));
         let label = Label::new(101).unwrap_or_else(|| unreachable!("101 < 128"));
         let asked = unlabelling(1, &record, label);
         assert_eq!(asked.get(crate::netlink::HDR), Some(&AF_INET6_FAMILY));
         assert_eq!(view_of(&asked[crate::netlink::HDR + 4..]).ends, ends);
-        assert_eq!(Addressed::of(&CtEnds::Unknown), None);
+        let unknown = CtView {
+            ends: CtEnds::Unknown,
+            ..view
+        };
+        assert_eq!(Addressed::of(&unknown), None);
+    }
+
+    /// Запись чужой зоны ищется в своей: просьба несёт зону вида, и наш же разбор читает её
+    /// обратно. Зона по умолчанию атрибута не несёт вовсе — ядро без зон его отвергло бы, а
+    /// золотые байты b4 (зона по умолчанию) остаются байт в байт (nevod#395).
+    #[test]
+    fn a_record_of_a_zone_is_asked_for_in_its_zone() {
+        let label = Label::new(101).unwrap_or_else(|| unreachable!("101 < 128"));
+        [0u16, 1, 7, u16::MAX].iter().for_each(|zone| {
+            let view = CtView {
+                ends: CtEnds::V4 {
+                    src: b4_tuple().src,
+                    dst: b4_tuple().dst,
+                    src_port: b4_tuple().src_port,
+                    dst_port: b4_tuple().dst_port,
+                    proto: b4_tuple().proto,
+                },
+                zone: *zone,
+                ..CtView::default()
+            };
+            let record = Addressed::of(&view).unwrap_or_else(|| unreachable!("концы известны"));
+            assert_eq!(record.zone, *zone);
+            [labelling(1, &record, label), unlabelling(1, &record, label)]
+                .iter()
+                .for_each(|asked| {
+                    let read = view_of(&asked[crate::netlink::HDR + 4..]);
+                    assert_eq!(read.zone, *zone, "зона {zone}");
+                    assert_eq!(read.tuple, Some(b4_tuple()));
+                    assert_eq!(attribute(asked, CTA_ZONE).is_some(), *zone != 0);
+                });
+        });
+    }
+
+    /// Каждая просьба — под своим номером, и номер в заголовке тот, под которым ждут ответ. Ноль
+    /// не выдаётся и после переполнения.
+    #[test]
+    fn every_request_goes_under_its_own_number() {
+        let dump = Dump {
+            fd: -1,
+            seq: Cell::new(u32::MAX - 1),
+        };
+        let numbers: Vec<u32> = (0..3).map(|_| dump.next_seq()).collect();
+        assert_eq!(numbers, vec![u32::MAX, 1, 2]);
+        let asked = labelling(
+            numbers[1],
+            &b4_record(),
+            Label::new(1).unwrap_or_else(|| unreachable!()),
+        );
+        assert_eq!(crate::netlink::u32_at(&asked, 8), Some(1));
+        assert_eq!(
+            crate::netlink::u32_at(&request(9, AF_UNSPEC_FAMILY), 8),
+            Some(9)
+        );
+    }
+
+    /// Отказы уборки — счётом и первым из них; пустой список отказа не строит.
+    #[test]
+    fn kept_is_built_only_from_refusals() {
+        assert_eq!(Kept::of(&[]), None);
+        let kept = Kept::of(&[DumpError::Kernel(-1), DumpError::Recv(4)])
+            .unwrap_or_else(|| unreachable!("два отказа"));
+        assert_eq!(kept.count().get(), 2);
+        assert_eq!(kept.first(), DumpError::Kernel(-1));
+        assert_eq!(
+            Unswept::Kept(kept).to_string(),
+            "метку не отдали записей: 2; первый отказ: Kernel(-1)"
+        );
     }
 
     /// Смена метки — `IPCTNL_MSG_CT_NEW` БЕЗ `NLM_F_CREATE`: обновление существующей записи, не
@@ -491,7 +685,7 @@ mod tests {
     #[test]
     fn a_relabel_updates_and_never_creates() {
         let label = Label::new(100).unwrap_or_else(|| unreachable!("100 < 128"));
-        let asked = unlabelling(5, &Addressed::V4(b4_tuple()), label);
+        let asked = unlabelling(5, &b4_record(), label);
         let flags = crate::netlink::u16_at(&asked, 6).unwrap_or_default();
         assert_eq!(
             crate::netlink::u16_at(&asked, 4),
@@ -535,8 +729,8 @@ mod tests {
         let full = vec![usize::MAX; 128 / width];
         let empty = vec![0usize; 128 / width];
         (0..128u8).filter_map(Label::new).for_each(|label| {
-            let set = labelling(1, &Addressed::V4(b4_tuple()), label);
-            let cleared = unlabelling(1, &Addressed::V4(b4_tuple()), label);
+            let set = labelling(1, &b4_record(), label);
+            let cleared = unlabelling(1, &b4_record(), label);
             let at = usize::from(label.bit());
             let only = |word: usize| match word == at / width {
                 true => 1usize << (at % width),
@@ -556,7 +750,7 @@ mod tests {
     #[test]
     fn the_labelled_bit_reads_back_as_itself() {
         (0..128u8).filter_map(Label::new).for_each(|label| {
-            let asked = labelling(1, &Addressed::V4(b4_tuple()), label);
+            let asked = labelling(1, &b4_record(), label);
             let labels = view_of(&asked[crate::netlink::HDR + 4..]).labels;
             assert!(
                 labels.is_some_and(|l| l.has(label.bit())),

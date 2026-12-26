@@ -147,6 +147,11 @@ pub struct CtView {
     /// Цель ответила хотя бы одним пакетом (`IPS_SEEN_REPLY` в `CTA_STATUS`). Ушедший и ни разу не
     /// отвеченный разговор — улика блэкхола, различимая без счётчиков (`acct` ядро может не вести).
     pub replied: bool,
+    /// Зона записи в исходном направлении — в ней ядро ищет запись по исходному кортежу. Ноль —
+    /// зона по умолчанию, а не «неизвестно»: её ядро не шлёт вовсе. Кортеж без зоны называет запись
+    /// только в нулевой, и просьба о записи другой зоны задела бы чужую либо ушла бы в `ENOENT`, а
+    /// бит пережил бы невод (nevod#395).
+    pub zone: u16,
 }
 
 const NFGEN: usize = 4;
@@ -179,6 +184,9 @@ const CTA_TIMESTAMP: u16 = 20;
 const CTA_TIMESTAMP_START: u16 = 1;
 const CTA_PROTOINFO: u16 = 4;
 const CTA_LABELS: u16 = 22;
+const CTA_ZONE: u16 = 18;
+/// Зона, объявленная внутри кортежа: так ядро шлёт зону, действующую лишь в одном направлении.
+const CTA_TUPLE_ZONE: u16 = 3;
 const CTA_PROTOINFO_TCP: u16 = 1;
 const CTA_PROTOINFO_TCP_STATE: u16 = 1;
 const CTA_IP_V6_SRC: u16 = 3;
@@ -315,6 +323,13 @@ fn tuple_of(ends: &CtEnds) -> Option<Tuple> {
     }
 }
 
+/// Зона, объявленная внутри кортежа, — если объявлена.
+fn zone_in(tuple: &[u8]) -> Option<u16> {
+    attrs(tuple)
+        .find(|(kind, _)| *kind == CTA_TUPLE_ZONE)
+        .and_then(|(_, value)| be16_at(value, 0))
+}
+
 fn started_at_of(body: &[u8]) -> Option<u64> {
     attrs(body)
         .find(|(kind, _)| *kind == CTA_TIMESTAMP_START)
@@ -338,6 +353,7 @@ pub fn view_of(body: &[u8]) -> CtView {
             CtView {
                 tuple: tuple_of(&ends),
                 ends,
+                zone: zone_in(value).unwrap_or(built.zone),
                 ..built
             }
         }
@@ -380,6 +396,10 @@ pub fn view_of(body: &[u8]) -> CtView {
         },
         CTA_LABELS => CtView {
             labels: labels_of(value),
+            ..built
+        },
+        CTA_ZONE => CtView {
+            zone: be16_at(value, 0).unwrap_or(built.zone),
             ..built
         },
         _unknown_to_us => built,

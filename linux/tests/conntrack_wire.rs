@@ -376,6 +376,45 @@ fn a_record_without_labels_does_not_claim_none_were_set() {
     );
 }
 
+/// Зона исходного направления — откуда бы ядро её ни прислало: общая (`CTA_ZONE`) или объявленная
+/// внутри исходного кортежа (`CTA_TUPLE_ZONE`). Зона одного лишь ответного направления ищущему по
+/// исходному кортежу не нужна — для него запись в зоне по умолчанию. Без атрибута — ноль, как у
+/// ядра (nevod#395).
+#[test]
+fn the_zone_of_the_original_direction_is_read_wherever_it_comes() {
+    use reflex_linux::conntrack::view_of;
+    let orig = tuple_orig(0x0A000001, 0x0A000002, 40000, 443);
+    let zoned = |kind: u16, inner: Vec<u8>, zone: u16| {
+        nested(
+            kind,
+            inner
+                .into_iter()
+                .chain(attr(3, &zone.to_be_bytes()))
+                .collect(),
+        )
+    };
+    let unwrapped = |tuple: Vec<u8>| tuple[4..].to_vec();
+    assert_eq!(view_of(&orig).zone, 0);
+    assert_eq!(
+        view_of(&[orig.clone(), attr(18, &7u16.to_be_bytes())].concat()).zone,
+        7
+    );
+    assert_eq!(
+        view_of(&[attr(18, &7u16.to_be_bytes()), orig.clone()].concat()).zone,
+        7,
+        "кортеж без зоны не стирает общую"
+    );
+    let in_orig = zoned(1, unwrapped(orig.clone()), 9);
+    assert_eq!(view_of(&in_orig).zone, 9);
+    assert_eq!(view_of(&in_orig).tuple, view_of(&orig).tuple);
+    let in_reply = zoned(
+        2,
+        unwrapped(tuple_reply(0x0A000002, 0x0A000001, 443, 40000)),
+        9,
+    );
+    assert_eq!(view_of(&[orig, in_reply].concat()).zone, 0);
+}
+
 /// Снимок края несёт метки тем же законом, что марку: один способ снять на все края.
 #[test]
 fn a_snapshot_of_the_edge_carries_its_labels() {

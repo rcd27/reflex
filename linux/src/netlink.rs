@@ -104,6 +104,33 @@ pub(crate) fn portion_of<T>(buffer: &[u8], pick: impl Fn(u16, &[u8]) -> Option<T
     walk(buffer, Vec::new(), &pick)
 }
 
+/// Из прочитанного — только ответ на просьбу `seq`: ядро повторяет в ответе её номер. Сообщение с
+/// чужим номером — хвост прерванного дампа или подтверждение прежней просьбы; прочитанное как своё,
+/// оно кончило бы дамп раньше времени или отдало бы чужой отказ (nevod#395). Обрыв на хвосте
+/// остаётся как есть: что он значит, решает обход порции.
+#[cfg(feature = "conntrack")]
+pub(crate) fn answering(buffer: &[u8], seq: u32) -> Vec<u8> {
+    std::iter::successors(Some(buffer), |rest| {
+        u32_at(rest, 0)
+            .map(|len| len as usize)
+            .filter(|len| *len >= HDR && *len <= rest.len())
+            .and_then(|len| rest.get(aligned(len).min(rest.len())..))
+            .filter(|next| !next.is_empty())
+    })
+    .flat_map(|rest| {
+        match (u32_at(rest, 0).map(|len| len as usize), u32_at(rest, 8)) {
+            (Some(len), Some(theirs)) if len >= HDR && len <= rest.len() => match theirs == seq {
+                true => rest.get(..aligned(len).min(rest.len())).unwrap_or(&[]),
+                false => &[],
+            },
+            (_, _) => rest,
+        }
+        .iter()
+        .copied()
+    })
+    .collect()
+}
+
 /// Обход TLV одного уровня. Длина в заголовке включает его самого; короче заголовка — обрыв, обход
 /// прекращается, а не пропускает байты наугад.
 #[cfg(any(test, feature = "conntrack", feature = "nfqueue"))]
@@ -196,6 +223,52 @@ mod tests {
         let body = nested(5, &inner);
         let read: Vec<u16> = attrs(&body).map(|(k, _)| k).collect();
         assert_eq!(read, vec![5], "тип без бита 0x8000");
+    }
+
+    /// Сообщение netlink с номером `seq` и типом `kind`, тело — `body`.
+    #[cfg(feature = "conntrack")]
+    fn message(kind: u16, seq: u32, body: &[u8]) -> Vec<u8> {
+        let len = (HDR + body.len()) as u32;
+        len.to_ne_bytes()
+            .into_iter()
+            .chain(kind.to_ne_bytes())
+            .chain(0u16.to_ne_bytes())
+            .chain(seq.to_ne_bytes())
+            .chain(0u32.to_ne_bytes())
+            .chain(body.iter().copied())
+            .chain(std::iter::repeat_n(0u8, aligned(body.len()) - body.len()))
+            .collect()
+    }
+
+    /// Чужой ответ вырезается, свой остаётся целиком и в порядке: подтверждение прежней просьбы
+    /// перед дампом не кончает дамп, хвост прерванного дампа не дописывается в новый.
+    #[cfg(feature = "conntrack")]
+    #[test]
+    fn only_the_answer_to_this_request_remains() {
+        let stale_ack = message(NLMSG_ERROR, 3, &0i32.to_ne_bytes());
+        let stale_done = message(NLMSG_DONE, 1, &[0; 4]);
+        let mine = message(0x100, 9, &[1, 2, 3]);
+        let mine_done = message(NLMSG_DONE, 9, &[0; 4]);
+        let read = [
+            stale_ack.clone(),
+            mine.clone(),
+            stale_done,
+            mine_done.clone(),
+        ]
+        .concat();
+        assert_eq!(answering(&read, 9), [mine, mine_done].concat());
+        assert_eq!(answering(&stale_ack, 9), Vec::<u8>::new());
+    }
+
+    /// Обрыв на хвосте не теряется и не выдумывается: обход порции видит его и ждёт продолжения.
+    #[cfg(feature = "conntrack")]
+    #[test]
+    fn a_torn_tail_survives_the_filter() {
+        let mine = message(0x100, 9, &[1, 2, 3]);
+        let torn = &message(0x100, 9, &[4; 8])[..10];
+        let read = [mine.as_slice(), torn].concat();
+        assert_eq!(answering(&read, 9), read);
+        assert_eq!(answering(&[], 9), Vec::<u8>::new());
     }
 
     /// Обрыв гасит обход целиком: фьюзность держит единственная ветка отказа.

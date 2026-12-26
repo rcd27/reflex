@@ -29,6 +29,7 @@ fn view(down: u64, up: u64, expires_in_secs: u64, tcp: Option<CtTcp>) -> CtView 
         dst: reflex_linux::conntrack::CtDst::Unknown,
         labels: None,
         replied: false,
+        zone: 0,
     }
 }
 

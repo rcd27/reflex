@@ -17,7 +17,7 @@
 use std::net::{Ipv4Addr, UdpSocket};
 use std::process::Command;
 
-use reflex_linux::conntrack::{Dump, Label, Labeller, Relabelled, Tuple};
+use reflex_linux::conntrack::{Addressed, Dump, Label, Labeller, Orig, Relabelled, Tuple};
 use reflex_linux::nflog::{Attach, LogSocket, Taken};
 use reflex_linux::nftables::{
     Chain, Condition, CtDir, Family, Hook, Log, Message, Nfproto, Owner, Rule, Table,
@@ -148,6 +148,14 @@ fn round(talks: &Talks, log: LogSocket, count: usize) -> Result<(LogSocket, Vec<
     talks.sent(count).map(|()| caught(log))
 }
 
+/// Запись по кортежу в зоне по умолчанию — опыт идёт в свежем пространстве, где других зон нет.
+fn in_default_zone(tuple: &Tuple) -> Addressed {
+    Addressed {
+        orig: Orig::V4(*tuple),
+        zone: 0,
+    }
+}
+
 /// Метка обоим разговорам по исходному кортежу записи из их копий.
 fn labelled(labeller: &Labeller, copies: &[Seen]) -> Vec<Result<Relabelled, String>> {
     [PLAIN_PORT, NATTED_PORT]
@@ -157,7 +165,11 @@ fn labelled(labeller: &Labeller, copies: &[Seen]) -> Vec<Result<Relabelled, Stri
                 .first()
                 .and_then(|copy| copy.orig)
                 .ok_or_else(|| format!("у копии {port} нет записи conntrack"))
-                .and_then(|orig| labeller.label(&orig).map_err(|e| format!("{e:?}")))
+                .and_then(|orig| {
+                    labeller
+                        .label(&in_default_zone(&orig))
+                        .map_err(|e| format!("{e:?}"))
+                })
         })
         .collect()
 }
@@ -258,7 +270,7 @@ fn witness() -> Result<bool, String> {
             c.header_dst == REWRITTEN && c.orig.is_some_and(|o| o.dst == u32::from(NATTED))
         }),
     );
-    let by_packet = natted.map(|c| labeller.label(&c.header));
+    let by_packet = natted.map(|c| labeller.label(&in_default_zone(&c.header)));
     let control = verdict(
         "контроль: по кортежу ПАКЕТА после DNAT запись не находится (Gone)",
         by_packet == Some(Ok(Relabelled::Gone)),

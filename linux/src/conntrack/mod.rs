@@ -15,7 +15,7 @@ mod events;
 mod label;
 mod wire;
 
-pub use dump::{Addressed, Dump, DumpError, Labeller, Relabelled, Unswept};
+pub use dump::{Addressed, Dump, DumpError, Kept, Labeller, Orig, Relabelled, Unswept};
 pub use edge::{CtEdge, TimeoutBase};
 pub use events::Events;
 pub use label::{bearing, Label};

@@ -49,12 +49,13 @@ pub fn bearing(views: &[CtView], label: Label) -> Vec<Addressed> {
     views
         .iter()
         .filter(|view| view.labels.is_some_and(|labels| labels.has(label.bit())))
-        .filter_map(|view| Addressed::of(&view.ends))
+        .filter_map(Addressed::of)
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::dump::Orig;
     use super::*;
     use reflex_core::edge::Labels;
 
@@ -73,9 +74,9 @@ mod tests {
     }
 
     fn port(record: &Addressed) -> u16 {
-        match record {
-            Addressed::V4(tuple) => tuple.src_port,
-            Addressed::V6 { src_port, .. } => *src_port,
+        match record.orig {
+            Orig::V4(tuple) => tuple.src_port,
+            Orig::V6 { src_port, .. } => src_port,
         }
     }
 
